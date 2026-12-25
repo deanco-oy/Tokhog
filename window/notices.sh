@@ -9,6 +9,11 @@ cd "$(dirname "$0")"
         printf '\n================================================================================\nFont: %s\n\n' "$(basename "$font" .txt | sed 's/OFL-//')"
         cat "$font"
     done
+    # The fonts inside egui, copied from its epaint_default_fonts.
+    for font in fonts/egui/*.txt; do
+        printf '\n================================================================================\nFont: %s\n\n' "$(basename "$font" .txt)"
+        cat "$font"
+    done
     printf '\n================================================================================\n'
     cargo about generate about.hbs
 } > "$1"

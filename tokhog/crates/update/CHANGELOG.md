@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.2
+
+- The first release on GitHub. From now on Tokhog can look for new versions and install them, if you allow it.
+
 ## 0.9.1
 
 - Tiles gives every tool a box by its rank, so that small ones have room for their name, price, tokens and share.

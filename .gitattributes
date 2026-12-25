@@ -1,0 +1,7 @@
+# The same line ends everywhere, because some files become part of the program.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.rgba binary
+*.ttf binary
+*.png binary
+*.ico binary

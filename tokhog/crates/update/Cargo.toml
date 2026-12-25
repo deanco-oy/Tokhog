@@ -2,7 +2,7 @@
 name = "tokhog-update"
 description = "Finds, checks and installs new versions of Tokhog"
 # The version of a release. The window's Cargo.toml has the same.
-version = "0.9.1"
+version = "0.9.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
