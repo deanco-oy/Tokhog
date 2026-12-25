@@ -91,9 +91,23 @@ impl Tool {
     /// read again. Those of others are not, and deleted ones stay as they were.
     pub(crate) fn reader(self) -> u8 {
         match self {
-            Tool::Kimi | Tool::OpenClaw | Tool::CommandCode | Tool::Cursor | Tool::Hermes | Tool::Cline => 2,
+            Tool::Kimi | Tool::OpenClaw | Tool::Hermes | Tool::Cline | Tool::Cursor => 3,
+            Tool::CommandCode | Tool::Qwen | Tool::Pi => 2,
             _ => 1,
         }
+    }
+
+    /// Whether a log is read on top of what was known when it has to be read from its
+    /// beginning. These tools take things out of their logs, and what was used stays
+    /// used. Only for readers that find again what they had read before.
+    pub(crate) fn takes_out(self) -> bool {
+        matches!(self, Tool::OpenClaw | Tool::Hermes | Tool::Qwen | Tool::ZCode)
+    }
+
+    /// Whether the texts of these databases get other numbers at every look, so that
+    /// what changed in one cannot be told.
+    pub(crate) fn renumbers(self) -> bool {
+        matches!(self, Tool::Hermes | Tool::Antigravity)
     }
 
     /// Short name for the command line and JSON.
@@ -175,7 +189,7 @@ impl Tool {
         roots
     }
 
-    fn usual_roots(self, env: &Env) -> Vec<PathBuf> {
+    pub(crate) fn usual_roots(self, env: &Env) -> Vec<PathBuf> {
         match self {
             Tool::Claude => claude::roots(env),
             Tool::Codex => codex::roots(env),
@@ -216,6 +230,7 @@ impl Tool {
             Tool::CommandCode => command_code::is_log(name).then_some(Format::Lines),
             Tool::LmStudio => name.ends_with(".log").then_some(Format::Lines),
             Tool::OpenClaw if name == "openclaw-agent.sqlite" => Some(Format::Sqlite),
+            Tool::OpenClaw if openclaw::is_packed(path, name) => Some(Format::ZstdLines),
             Tool::OpenClaw => openclaw::is_log(name).then_some(Format::Lines),
             Tool::Hermes => (name == "state.db").then_some(Format::Sqlite),
             Tool::ZCode => (name == "db.sqlite").then_some(Format::Sqlite),
@@ -406,13 +421,16 @@ pub struct Env {
     pub vars: HashMap<String, String>,
     /// Folders the person added, beside the usual ones.
     pub folders: Vec<(Tool, PathBuf)>,
+    /// Folders the person took out again. What was in them no longer counts, whether
+    /// or not it is still there.
+    pub removed: Vec<(Tool, PathBuf)>,
 }
 
 impl Env {
     pub fn current() -> Self {
         let vars =
             std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
-        Self { home: std::env::home_dir().unwrap_or_default(), vars, folders: vec![] }
+        Self { home: std::env::home_dir().unwrap_or_default(), vars, folders: vec![], removed: vec![] }
     }
 
     fn folders_file(&self) -> PathBuf {
@@ -423,10 +441,24 @@ impl Env {
     /// them. Call it after [`move_old_data`](Self::move_old_data).
     pub fn load_folders(&mut self) {
         let text = std::fs::read_to_string(self.folders_file()).unwrap_or_default();
-        self.folders = (text.lines())
-            .filter_map(|l| l.split_once('='))
-            .filter_map(|(key, folder)| Some((Tool::ALL.into_iter().find(|t| t.key() == key)?, folder.into())))
-            .collect();
+        let folders = |mark: &str| {
+            (text.lines())
+                .filter_map(|l| l.split_once('='))
+                .filter_map(|(key, folder)| {
+                    let key = key.strip_prefix(mark)?;
+                    Some((Tool::ALL.into_iter().find(|t| t.key() == key)?, folder.into()))
+                })
+                .collect()
+        };
+        self.folders = folders("");
+        // Versions before 0.11 skip these lines.
+        self.removed = folders("-");
+    }
+
+    /// Whether this log was in a folder that the person has taken out since.
+    pub(crate) fn is_out(&self, tool: Tool, log: &str) -> bool {
+        let inside = |folder: &PathBuf| Path::new(log).starts_with(folder);
+        self.removed.iter().any(|(t, folder)| *t == tool && inside(folder)) && !tool.roots(self).iter().any(inside)
     }
 
     /// Also counts what is in this folder, from now on and after the next start. The
@@ -442,23 +474,38 @@ impl Env {
         if tool.roots(self).iter().any(|root| folder.starts_with(root)) {
             return Err("Tokhog already looks there".into());
         }
-        self.change_folders(|all| all.push((tool, folder.to_owned())))
+        let one = (tool, folder.to_owned());
+        self.change_folders(|all, removed| {
+            removed.retain(|r| *r != one);
+            all.push(one);
+        })
     }
 
     /// Takes a folder out again. The logs in it no longer count.
     pub fn remove_folder(&mut self, tool: Tool, folder: &Path) -> Result<(), String> {
-        self.change_folders(|all| all.retain(|(t, f)| !(*t == tool && f == folder)))
+        let one = (tool, folder.to_owned());
+        self.change_folders(|all, removed| {
+            all.retain(|f| *f != one);
+            if !removed.contains(&one) {
+                removed.push(one);
+            }
+        })
     }
 
-    fn change_folders(&mut self, change: impl FnOnce(&mut Vec<(Tool, PathBuf)>)) -> Result<(), String> {
-        let mut folders = self.folders.clone();
-        change(&mut folders);
-        let text: String = folders.iter().map(|(t, f)| format!("{}={}\n", t.key(), f.display())).collect();
+    fn change_folders(
+        &mut self,
+        change: impl FnOnce(&mut Vec<(Tool, PathBuf)>, &mut Vec<(Tool, PathBuf)>),
+    ) -> Result<(), String> {
+        let (mut folders, mut removed) = (self.folders.clone(), self.removed.clone());
+        change(&mut folders, &mut removed);
+        let line = |mark: &str, (t, f): &(Tool, PathBuf)| format!("{mark}{}={}\n", t.key(), f.display());
+        let text: String = folders.iter().map(|f| line("", f)).chain(removed.iter().map(|f| line("-", f))).collect();
         let file = self.folders_file();
         std::fs::create_dir_all(self.data_dir())
             .and_then(|()| std::fs::write(file, text))
             .map_err(|e| e.to_string())?;
         self.folders = folders;
+        self.removed = removed;
         Ok(())
     }
 
@@ -525,4 +572,10 @@ impl Env {
             .collect();
         (!list.is_empty()).then_some(list)
     }
+}
+
+/// All of a file, unless it is larger than `most`, or a pipe or device that may never end.
+pub(crate) fn read_small(path: &Path, most: u64) -> Option<Vec<u8>> {
+    let is_small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= most);
+    is_small.then(|| std::fs::read(path).ok())?
 }

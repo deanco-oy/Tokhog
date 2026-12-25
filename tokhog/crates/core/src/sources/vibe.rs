@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::Env;
+use super::{Env, read_small};
 use crate::event::{Event, FileData, Tokens, hash};
 use crate::num::time_ms;
 
@@ -36,8 +36,7 @@ pub(crate) fn beside(meta: &Path) -> Vec<PathBuf> {
 
 /// None of them is nearly as large as this, and all of one is held in memory.
 fn small(path: &Path) -> Option<Vec<u8>> {
-    let is_small = fs::metadata(path).is_ok_and(|m| m.len() <= 256 << 20);
-    is_small.then(|| fs::read(path).ok())?
+    read_small(path, 256 << 20)
 }
 
 fn projection(folder: &Path) -> Option<PathBuf> {

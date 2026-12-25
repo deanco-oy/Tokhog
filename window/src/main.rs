@@ -34,9 +34,12 @@ mod view;
 mod worker;
 mod wrapped;
 
+#[cfg(test)]
+mod tests;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use asker::Asker;
@@ -132,7 +135,7 @@ fn level(on_top: bool) -> egui::WindowLevel {
 
 const OWNERS: &str = "Tool names belong to their owners. Tokhog is an independent project, \
     not affiliated with or endorsed by them.";
-const NO_SAMPLE: &str = "There are no made-up numbers for this page.";
+const NO_SAMPLE: &str = "There are no made-up numbers for this.";
 const WHOLE: [f32; 2] = [340.0, 660.0];
 
 /// When the program started, and the options it was given.
@@ -168,7 +171,7 @@ struct App {
     model_search: String,
     /// The tools with a folder to look in, and the tool to add one for. Only while
     /// Settings are open.
-    found: Option<Vec<Tool>>,
+    found: Option<Arc<OnceLock<Vec<Tool>>>>,
     folder_for: Tool,
     pen: pen::State,
     /// The project whose tokens the badge tells, or all of them.
@@ -404,6 +407,8 @@ impl App {
         self.worker.set_hidden(!visible);
         ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
         if visible {
+            // Otherwise a minimized one stays in the taskbar.
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
     }
@@ -940,7 +945,7 @@ impl App {
         ui.label(RichText::new("Look for updates?").heading());
         ui.add_space(6.0);
         ui.label(
-            "Once a day, Tokhog can ask GitHub whether there is a new version. It sends \
+            "At the start and once a day, Tokhog can ask GitHub for a new version. It sends \
              nothing about you or your usage, and installs nothing until you click.",
         );
         ui.add_space(12.0);
@@ -985,7 +990,7 @@ impl App {
             }
             let mut on = self.settings.updates == Some(true);
             if ui
-                .checkbox(&mut on, "Look for new versions once a day")
+                .checkbox(&mut on, "Look for new versions at the start and once a day")
                 .changed()
             {
                 self.set_updates(on);
@@ -1052,6 +1057,11 @@ impl App {
     /// Folders beside the usual ones, for logs kept elsewhere and other profiles.
     fn folders(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("More folders").heading());
+        if self.start.sample {
+            ui.label(NO_SAMPLE);
+            ui.add_space(10.0);
+            return;
+        }
         let how = "For logs that a tool keeps in another place, or a second profile. \
                    Choose the folder of the tool, such as .codex-work.";
         ui.label(RichText::new(how).small().weak());
@@ -1062,7 +1072,8 @@ impl App {
                     result = Some(self.env.remove_folder(*tool, folder));
                 }
                 let folder = view::folder(folder, &self.env);
-                ui.label(format!("{}: {folder}", tool.title()));
+                // Its end can be read by pointing at it.
+                ui.add(egui::Label::new(format!("{}: {folder}", tool.title())).truncate());
             });
         }
         ui.horizontal(|ui| {
@@ -1084,7 +1095,7 @@ impl App {
             Some(Ok(())) => {
                 self.note.clear();
                 self.found = None;
-                self.worker.set_folders(self.env.folders.clone());
+                self.worker.set_folders(self.env.clone());
             }
             Some(Err(e)) => self.note = format!("Not changed: {e}."),
             None => {}
@@ -1131,15 +1142,16 @@ impl App {
             );
             let find = self.search.trim().to_lowercase();
             let env = &self.env;
-            let found = self.found.get_or_insert_with(|| {
-                let has_folder = |t: &Tool| t.roots(env).iter().any(|r| r.is_dir());
-                Tool::ALL.into_iter().filter(has_folder).collect()
-            });
+            let ctx = ui.ctx();
+            let found = self
+                .found
+                .get_or_insert_with(|| look_for_folders(env, ctx))
+                .get();
             for (tool, on) in &mut self.settings.tools {
                 if tool.title().to_lowercase().contains(&find) {
                     chosen |= ui.checkbox(on, tool.title()).changed();
                     let news = self.news.as_ref().filter(|_| *on);
-                    if let Some(news) = news {
+                    if let (Some(news), Some(found)) = (news, found) {
                         let words = view::found(*tool, env, found.contains(tool), news);
                         ui.label(RichText::new(words).small().weak());
                     }
@@ -1170,6 +1182,19 @@ impl App {
             self.worker.set_tools(self.settings.chosen());
         }
     }
+}
+
+/// Which tools have a folder for logs. A folder on another computer can take long to
+/// answer, so this does not wait for it.
+fn look_for_folders(env: &Env, ctx: &egui::Context) -> Arc<OnceLock<Vec<Tool>>> {
+    let found = Arc::new(OnceLock::new());
+    let (tell, env, ctx) = (found.clone(), env.clone(), ctx.clone());
+    std::thread::spawn(move || {
+        let has_folder = |t: &Tool| t.roots(&env).iter().any(|r| r.is_dir());
+        let _ = tell.set(Tool::ALL.into_iter().filter(has_folder).collect());
+        ctx.request_repaint();
+    });
+    found
 }
 
 impl shell::App for App {
@@ -1205,6 +1230,12 @@ impl shell::App for App {
             ctx.request_repaint_after(update::EVERY);
         }
         self.nav.new_version = self.updates.unseen;
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() {
+            // The answer is shown there. First, as a new page clears what the last one said.
+            self.nav.page = Page::Settings;
+            self.changelog = false;
+        }
         let page = (self.nav.page == Page::More).then(|| self.settings.what_if.clone());
         if page != self.page {
             self.worker.set_extras(page.clone());
@@ -1223,9 +1254,7 @@ impl shell::App for App {
             self.note.clear();
             self.save_settings();
         }
-        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         for dropped in dropped {
-            self.nav.page = Page::Settings;
             self.import(dropped.path());
         }
         while let Ok(action) = self.actions.try_recv() {

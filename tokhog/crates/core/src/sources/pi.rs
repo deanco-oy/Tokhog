@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use super::Env;
+use super::{Env, read_small};
 use crate::event::{Event, FileData, Tokens, hash};
 use crate::num::{count, number, time_ms};
 
@@ -15,7 +15,22 @@ pub(super) const WORDS: &[&str] = &["\"usage\"", "\"type\":\"session\"", "\"type
 pub(super) fn roots(env: &Env) -> Vec<PathBuf> {
     // A folder set for the sessions leaves older ones where they were.
     let agent = env.home_path("PI_CODING_AGENT_DIR").unwrap_or_else(|| env.home.join(".pi/agent"));
-    [Some(agent.join("sessions")), env.home_path("PI_CODING_AGENT_SESSION_DIR")].into_iter().flatten().collect()
+    let set = env.home_path("PI_CODING_AGENT_SESSION_DIR").or_else(|| session_folder(env, &agent));
+    [Some(agent.join("sessions")), set].into_iter().flatten().collect()
+}
+
+/// The folder in Pi's settings. One that depends on where Pi was started cannot be
+/// known, and one around the home folder would take minutes to look through.
+fn session_folder(env: &Env, agent: &Path) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Settings {
+        session_dir: String,
+    }
+    let text = read_small(&agent.join("settings.json"), 1 << 20)?;
+    let folder = PathBuf::from(serde_json::from_slice::<Settings>(&text).ok()?.session_dir);
+    let folder = folder.strip_prefix("~").map(|rest| env.home.join(rest)).unwrap_or(folder);
+    (folder.is_absolute() && !env.home.starts_with(&folder)).then_some(folder)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -41,9 +56,12 @@ struct Line<'a> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Message {
     role: Option<String>,
     model: Option<String>,
+    /// Who answered, if a router chose that.
+    response_model: Option<String>,
     usage: Option<Usage>,
 }
 
@@ -96,10 +114,15 @@ pub(super) fn line(s: &mut State, path: &Path, text: &[u8], out: &mut FileData) 
         Some("message") => {
             let m: Message = serde_json::from_str(line.message?.get()).ok()?;
             if m.role.as_deref() == Some("assistant") {
-                if let Some(model) = &m.model {
+                // Often only the same with a date, which would split a model in two.
+                let other = m.response_model.filter(|r| {
+                    !r.is_empty() && m.model.as_ref().is_none_or(|asked| !r.starts_with(asked.as_str()))
+                });
+                let model = other.or(m.model);
+                if let Some(model) = &model {
                     s.model.clone_from(model);
                 }
-                (m.model, m.usage)
+                (model, m.usage)
             } else {
                 // The result of a tool that asked some model by itself, without saying
                 // which.

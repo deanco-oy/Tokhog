@@ -79,7 +79,14 @@ fn candidates(model: &str) -> Vec<String> {
     if let Some(at) = name.find("anthropic.") {
         name = name[at + "anthropic.".len()..].to_owned();
     }
+    if let Some(rest) = name.strip_prefix("openai.") {
+        name = rest.to_owned();
+    }
     let mut out = vec![name.clone()];
+    // OpenRouter's and Cursor's ways to say that it thinks.
+    if let Some(short) = name.strip_suffix(":thinking").or_else(|| name.strip_suffix("-1m-thinking")) {
+        name = short.to_owned();
+    }
     for end in ["[1m]", "-1m-internal", "-1m"] {
         if let Some(short) = name.strip_suffix(end) {
             name = short.to_owned();
@@ -260,6 +267,19 @@ mod tests {
         near(cost("claude-haiku-5-5", "2026-12-24T00:00:00Z", t(100_000)), 0.01);
         near(cost("claude-haiku-5-5", "2026-12-24T00:00:00Z", t(200_000)), 0.1);
         near(cost("gpt-6.2-sol", "2026-12-24T00:00:00Z", t(1_000_000)), 4.0);
+    }
+
+    #[test]
+    fn knows_other_spellings() {
+        let prices = Prices::bundled();
+        for (known, other) in [
+            ("claude-sonnet-4-6", "claude-4.6-sonnet-1m-thinking"),
+            ("claude-opus-4-6", "anthropic/claude-opus-4.6:thinking"),
+            ("gpt-5.4", "openai.gpt-5.4"),
+        ] {
+            assert!(prices.find(known).is_some(), "{known}");
+            assert!(prices.find(other).is_some(), "{other}");
+        }
     }
 
     #[test]

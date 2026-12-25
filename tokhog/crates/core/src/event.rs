@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::Xxh3;
@@ -131,10 +131,27 @@ pub(crate) struct FileData {
     lookup: HashMap<String, u32>,
     #[serde(skip)]
     by_id: HashMap<u64, u32>,
+    /// The sessions in `folders`.
+    #[serde(skip)]
+    placed: HashSet<u32>,
+}
+
+/// No name or path is nearly this long, but a damaged log can hold one, and names stay
+/// in memory.
+const LONGEST_NAME: usize = 4096;
+
+/// The beginning of `s` with at most `most` bytes.
+fn beginning(s: &str, most: usize) -> &str {
+    let mut end = s.len().min(most);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 impl FileData {
     pub fn intern(&mut self, s: &str) -> u32 {
+        let s = beginning(s, LONGEST_NAME);
         // The maps are not saved, so refill them after loading from the cache.
         if self.lookup.len() != self.strings.len() {
             self.lookup = (0..).zip(&self.strings).map(|(i, s)| (s.clone(), i)).collect();
@@ -164,13 +181,17 @@ impl FileData {
         self.limits.shrink_to_fit();
         self.lookup = HashMap::new();
         self.by_id = HashMap::new();
+        self.placed = HashSet::new();
     }
 
     /// Notes where a session works. Only the first folder counts: later ones are
     /// where it went from there.
     pub fn works_in(&mut self, session: &str, folder: &str) {
         let session = self.intern(session);
-        if !self.folders.iter().any(|f| f.0 == session) {
+        if self.placed.len() != self.folders.len() {
+            self.placed = self.folders.iter().map(|f| f.0).collect();
+        }
+        if self.placed.insert(session) {
             let folder = self.intern(folder);
             self.folders.push((session, folder));
         }

@@ -56,6 +56,37 @@ fn forgets_deleted_logs_only_when_told_to() {
 }
 
 #[test]
+fn forgets_only_the_tools_named_and_refuses_what_it_would_ignore() {
+    let home = home();
+    let log = home.path().join(".codex/sessions/2026/12/01/rollout-1.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let u = json!({ "input_tokens": 77, "cached_input_tokens": 0, "output_tokens": 5, "total_tokens": 82 });
+    let lines = [
+        json!({ "timestamp": "2026-12-01T10:00:00Z", "type": "session_meta", "payload": { "id": "t" } }),
+        json!({ "timestamp": "2026-12-01T10:00:01Z", "type": "event_msg", "payload": { "type": "token_count",
+            "info": { "total_token_usage": u, "last_token_usage": u } } }),
+    ];
+    std::fs::write(&log, lines.map(|l| format!("{l}\n")).concat()).unwrap();
+    text(&run(home.path(), &["tools"]));
+    std::fs::remove_file(&log).unwrap();
+    std::fs::remove_file(home.path().join(".claude/projects/p/abc.jsonl")).unwrap();
+    text(&run(home.path(), &["tools"]));
+    assert!(!run(home.path(), &["forget-deleted", "--yes", "--since", "2026-12-05"]).status.success());
+    let done = text(&run(home.path(), &["forget-deleted", "--yes", "--tool", "codex"]));
+    assert!(done.starts_with("Forgot 1 deleted log with 82 tokens"), "{done}");
+    let left = text(&run(home.path(), &["tools", "--exact"]));
+    assert!(left.contains("Claude Code") && !left.contains("Codex"), "{left}");
+    // A damaged file is not the same as nothing to forget.
+    let kept = env_of(home.path()).data_dir().join("kept.bin");
+    std::fs::write(&kept, "garbage").unwrap();
+    let out = run(home.path(), &["forget-deleted"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("damaged"), "{out:?}");
+    // It is put aside, and whoever wants everything forgotten should know where.
+    let done = text(&run(home.path(), &["forget-deleted", "--yes"]));
+    assert!(done.contains(&kept.with_file_name("kept.damaged").display().to_string()), "{done}");
+}
+
+#[test]
 fn prints_json_and_filters() {
     let home = home();
     let get = |args: &[&str]| -> Value { serde_json::from_str(&text(&run(home.path(), args))).unwrap() };
@@ -106,8 +137,8 @@ fn a_narrow_terminal_cuts_names_but_no_numbers() {
     // The width is only used for a person, so this asks the table itself.
     let long = "a-model-with-a-name-that-goes-on-and-on-and-on-and-on-and-on";
     let home = home();
-    let line = json!({ "sessionId": "s", "timestamp": "2026-12-02T10:00:00Z", "requestId": "r", "message":
-        { "id": "m", "model": long, "usage": { "input_tokens": 1, "output_tokens": 1 } } });
+    let line = json!({ "sessionId": "s", "timestamp": "2026-12-02T10:00:00Z", "requestId": "r2", "message":
+        { "id": "m2", "model": long, "usage": { "input_tokens": 1, "output_tokens": 1 } } });
     std::fs::write(home.path().join(".claude/projects/p/more.jsonl"), line.to_string() + "\n").unwrap();
     if cfg!(target_os = "linux") {
         // `script` gives the program a terminal.
@@ -121,7 +152,32 @@ fn a_narrow_terminal_cuts_names_but_no_numbers() {
             .output();
         let Ok(out) = out else { return }; // Not installed.
         let out = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(out.contains("Total") && !out.contains(long), "{out}");
+        // Below the table it is named in full, as one without a known price.
+        let table = out.split("? No price").next().unwrap();
+        assert!(table.contains("Total") && table.contains("2026-12-02") && !table.contains(long), "{out}");
+    }
+}
+
+#[test]
+fn sessions_fit_a_usual_terminal() {
+    let home = home();
+    let line = json!({ "sessionId": "0123abcd-0123-0123-0123-0123456789ab", "timestamp": "2026-12-02T10:00:00Z", "requestId": "r2",
+        "message": { "id": "m2", "model": "claude-opus-5-6", "usage": { "input_tokens": 1_000_000, "output_tokens": 1 } } });
+    std::fs::write(home.path().join(".claude/projects/p/more.jsonl"), line.to_string() + "\n").unwrap();
+    if cfg!(target_os = "linux") {
+        let program = env!("CARGO_BIN_EXE_tokhog");
+        let out = std::process::Command::new("script")
+            .args(["-qec", &format!("{program} sessions --utc"), "/dev/null"])
+            .env("HOME", home.path())
+            .env("COLUMNS", "80")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .output();
+        let Ok(out) = out else { return }; // Not installed.
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.contains("0123abcd") && out.contains("1.0M") && out.contains("$4.00"), "{out}");
+        let table = &out[out.find("Last used").unwrap()..];
+        assert!(table.lines().all(|l| l.trim_end().chars().count() <= 80), "{out}");
     }
 }
 
@@ -140,7 +196,7 @@ fn takes_over_the_folder_from_before_the_name() {
 
 fn env_of(home: &std::path::Path) -> tokhog_core::Env {
     let local = home.join("local").to_string_lossy().into_owned();
-    tokhog_core::Env { home: home.to_owned(), vars: [("LOCALAPPDATA".to_owned(), local)].into(), folders: vec![] }
+    tokhog_core::Env { home: home.to_owned(), vars: [("LOCALAPPDATA".to_owned(), local)].into(), folders: vec![], removed: vec![] }
 }
 
 #[test]
@@ -154,4 +210,17 @@ fn knows_its_version_and_stays_offline_without_a_release_address() {
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("cannot update itself"));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_name_cannot_command_the_terminal() {
+    let home = home();
+    let dir = home.path().join(".gemini/antigravity/conversations");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("\x1b]0;x\x07evil.db"), "not a database".repeat(100)).unwrap();
+    let told = run(home.path(), &["tools"]).stderr;
+    let told = String::from_utf8_lossy(&told);
+    assert!(told.contains("evil.db"), "{told}");
+    assert!(!told.contains(['\x1b', '\x07']), "{told:?}");
 }

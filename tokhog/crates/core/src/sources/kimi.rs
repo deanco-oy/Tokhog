@@ -48,7 +48,6 @@ struct Line {
     model: Option<String>,
     model_alias: Option<String>,
     usage: Option<Code>,
-    usage_scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -140,8 +139,9 @@ pub(super) fn line(s: &mut State, path: &Path, text: &[u8], out: &mut FileData) 
                 s.models.insert(alias, model);
             }
         }
-        // Records of the whole session repeat what its turns add up to.
-        Some("usage.record") if line.usage_scope.as_deref() == Some("turn") => {
+        // One for each request, also those that belong to no turn: compaction, checks
+        // and predictions.
+        Some("usage.record") => {
             let u = line.usage?;
             let ts = line.time? as i64;
             let alias = line.model.unwrap_or_default();

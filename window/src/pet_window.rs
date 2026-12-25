@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC,
@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_TOPMOST,
     MSG, PostMessageW, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, ULW_ALPHA,
-    UpdateLayeredWindow, WM_APP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::w;
@@ -85,6 +85,24 @@ impl Drop for Pet {
     }
 }
 
+/// The usual answers, but another program cannot close the pet alone: its thread would
+/// wait for messages to a window that is gone. The pet leaves with its `Pet`.
+///
+/// # Safety
+/// Only for the system to call, with the arguments of a message.
+unsafe extern "system" fn answer(
+    window: HWND,
+    message: u32,
+    more: WPARAM,
+    rest: LPARAM,
+) -> LRESULT {
+    if message == WM_CLOSE {
+        return 0;
+    }
+    // SAFETY: hands on what the system gave.
+    unsafe { DefWindowProcW(window, message, more, rest) }
+}
+
 struct Window {
     handle: HWND,
     look: Arc<Mutex<Look>>,
@@ -106,7 +124,7 @@ impl Window {
         let handle = unsafe {
             let module = GetModuleHandleW(std::ptr::null());
             let class = WNDCLASSW {
-                lpfnWndProc: Some(DefWindowProcW),
+                lpfnWndProc: Some(answer),
                 hInstance: module,
                 lpszClassName: name,
                 ..std::mem::zeroed()

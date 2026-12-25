@@ -168,6 +168,83 @@ fn the_cache_saves_reading_and_survives_damage() {
     }
 }
 
+/// A cache large enough that a few new requests go to the file beside it.
+fn many_logs(h: &Home) -> u64 {
+    let mut sum = 0;
+    for file in 0..40u64 {
+        let ids = file * 500 + 100..file * 500 + 600;
+        sum += ids.clone().sum::<u64>();
+        h.write(&format!(".claude/projects/p/{file}.jsonl"), ids.map(|n| answer(n, NOON)).collect::<String>());
+    }
+    sum
+}
+
+#[test]
+fn a_few_new_requests_do_not_write_the_whole_cache() {
+    let h = Home::new();
+    let mut sum = many_logs(&h);
+    assert_eq!(read_input(&h, false), sum);
+    let (cache, newer) = (h.path("cache.bin"), h.path("cache.bin.newer"));
+    let base = std::fs::read(&cache).unwrap();
+    assert!(!newer.exists());
+    // One more in an old log, and one in a new log.
+    h.append(".claude/projects/p/3.jsonl", &answer(1, NOON));
+    h.write(LOG, answer(2, NOON));
+    sum += 3;
+    assert_eq!(read_input(&h, false), sum);
+    assert!(std::fs::read(&cache).unwrap() == base);
+    let small = std::fs::metadata(&newer).unwrap().len() as usize;
+    assert!(small > 0 && small < base.len() / 10, "{small} of {}", base.len());
+    let mut s = h.scanner(&[Tool::Claude], true);
+    assert_eq!((s.refresh().files_read, input(&s)), (0, sum));
+    // Only what is in the damaged file is read again.
+    let bytes = std::fs::read(&newer).unwrap();
+    std::fs::write(&newer, &bytes[..bytes.len() / 2]).unwrap();
+    let mut s = h.scanner(&[Tool::Claude], true);
+    assert_eq!((s.refresh().files_read, input(&s)), (2, sum));
+    // After much more, there is one file again.
+    std::fs::write(&newer, &bytes).unwrap();
+    for file in 0..40u64 {
+        h.append(&format!(".claude/projects/p/{file}.jsonl"), &answer(100_000 + file, NOON));
+        sum += 100_000 + file;
+    }
+    assert_eq!(read_input(&h, false), sum);
+    assert!(!newer.exists());
+    // One from before says nothing about the new file.
+    std::fs::write(&newer, &bytes).unwrap();
+    let mut s = h.scanner(&[Tool::Claude], true);
+    assert_eq!((s.refresh().files_read, input(&s)), (0, sum));
+}
+
+#[test]
+fn a_cache_that_another_copy_replaced_is_written_whole() {
+    let h = Home::new();
+    let sum = many_logs(&h);
+    let mut s = h.scanner(&[Tool::Claude], true);
+    s.refresh();
+    s.save().unwrap();
+    std::fs::write(h.path("cache.bin"), "something else").unwrap();
+    h.write(LOG, answer(2, NOON));
+    s.refresh();
+    s.save().unwrap();
+    let mut s = h.scanner(&[Tool::Claude], true);
+    assert_eq!((s.refresh().files_read, input(&s)), (0, sum + 2));
+}
+
+#[test]
+fn a_deleted_log_goes_from_the_cache_to_the_kept_ones() {
+    let h = Home::new();
+    let sum = many_logs(&h);
+    read_input(&h, false);
+    let base = std::fs::read(h.path("cache.bin")).unwrap();
+    std::fs::remove_file(h.path(".claude/projects/p/7.jsonl")).unwrap();
+    assert_eq!(read_input(&h, false), sum);
+    assert!(std::fs::read(h.path("cache.bin")).unwrap() == base);
+    // Without that file only the cache would know it, and it must not.
+    std::fs::remove_file(h.path("kept.bin")).unwrap();
+    assert_eq!(read_input(&h, false), sum - (3600..4100).sum::<u64>());
+}
+
 #[test]
 fn a_run_with_fewer_tools_keeps_the_others_in_the_cache() {
     let h = Home::new();

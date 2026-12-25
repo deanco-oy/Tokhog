@@ -51,6 +51,12 @@ fn cells(text: &str) -> Vec<Vec<String>> {
 const COUNTED: [&str; 7] =
     ["Date", "Model", "Input (w/ Cache Write)", "Input (w/o Cache Write)", "Cache Read", "Output Tokens", "Cost"];
 
+/// Whether this exported usage file has any request that can be read.
+pub fn cursor_has_usage(text: &str) -> bool {
+    let mut data = FileData::default();
+    whole(text.as_bytes(), &mut data).is_some() && !data.events.is_empty()
+}
+
 /// An exported usage file with only the columns that are counted. `None` if it
 /// is something else.
 pub fn cursor_export(text: &str) -> Option<String> {
@@ -100,11 +106,14 @@ pub(super) fn whole(text: &[u8], out: &mut FileData) -> Option<()> {
         if row.len() < 2 {
             continue;
         }
-        let ts = time_ms(cell(date)).or_else(|| {
+        // A day without a time begins where the person is. In the id it does not, as
+        // they could move.
+        let times = time_ms(cell(date)).map(|ts| (ts, ts)).or_else(|| {
             let day: jiff::civil::Date = cell(date).parse().ok()?;
-            Some(day.to_zoned(jiff::tz::TimeZone::system()).ok()?.timestamp().as_millisecond())
+            let begin = |zone| Some(day.to_zoned(zone).ok()?.timestamp().as_millisecond());
+            Some((begin(jiff::tz::TimeZone::system())?, begin(jiff::tz::TimeZone::UTC)?))
         });
-        let Some(ts) = ts else {
+        let Some((ts, fixed)) = times else {
             out.bad_lines += 1;
             continue;
         };
@@ -116,10 +125,10 @@ pub(super) fn whole(text: &[u8], out: &mut FileData) -> Option<()> {
             cache_write: count(write),
             ..Tokens::default()
         };
-        let nth = seen.entry(id(ts, &tokens, 0)).and_modify(|n| *n += 1).or_default();
+        let nth = seen.entry(id(fixed, &tokens, 0)).and_modify(|n| *n += 1).or_default();
         let event = Event {
             ts,
-            id: id(ts, &tokens, *nth),
+            id: id(fixed, &tokens, *nth),
             model: out.intern(cell(model)),
             session: out.intern("exported usage"),
             tokens,

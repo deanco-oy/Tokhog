@@ -1,6 +1,7 @@
 //! OpenClaw: `~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite`, and one
 //! `sessions/<session>.jsonl` per session from versions before September 2026.
-//! Both hold the same lines, and moving to the database keeps their ids.
+//! Both hold the same lines, and moving to the database keeps their ids. Sessions idle
+//! for a month move on into packed files, `sessions/cold/<hash>.jsonl.zst`.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -15,7 +16,16 @@ use super::sqlite::{column_or_null, has_column, open};
 use crate::event::{Event, FileData, Tokens, hash};
 use crate::num::{count, number, time_ms};
 
-pub(super) const WORDS: &[&str] = &["\"usage\"", "\"model_change\"", "\"model-snapshot\""];
+pub(super) const WORDS: &[&str] = &[
+    "\"usage\"",
+    "\"model_change\"",
+    "\"model-snapshot\"",
+    // The same inside the texts of a packed file, and its first line.
+    "\"usage\\\"",
+    "\"model_change\\\"",
+    "\"model-snapshot\\\"",
+    "\"header\"",
+];
 
 pub(super) fn roots(env: &Env) -> Vec<PathBuf> {
     env.paths("OPENCLAW_STATE_DIR")
@@ -32,9 +42,14 @@ pub(super) fn is_log(name: &str) -> bool {
     name.ends_with(".jsonl") || name.contains(".jsonl.reset.") || name.contains(".jsonl.deleted.")
 }
 
+pub(super) fn is_packed(path: &Path, name: &str) -> bool {
+    name.ends_with(".jsonl.zst") && path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "cold")
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct State {
-    /// The model in use, by session.
+    /// The model in use, by session. In a packed file, the one without a name is not a
+    /// model but the session that the file holds.
     models: HashMap<String, String>,
     newest: i64,
 }
@@ -47,6 +62,7 @@ struct Line {
     id: Option<String>,
     timestamp: Option<Value>,
     model_id: Option<String>,
+    custom_type: Option<String>,
     data: Option<Value>,
     message: Option<Message>,
 }
@@ -91,26 +107,53 @@ fn any_time(v: Option<&Value>) -> Option<i64> {
     }
 }
 
+/// One line of a packed file.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Packed {
+    session_id: Option<String>,
+    row: Option<PackedRow>,
+}
+
+#[derive(Deserialize)]
+struct PackedRow {
+    event_json: Option<String>,
+    #[serde(default, deserialize_with = "number")]
+    created_at: Option<f64>,
+}
+
 pub(super) fn line(s: &mut State, path: &Path, text: &[u8], out: &mut FileData) -> Option<()> {
     let name = path.file_name()?.to_str()?;
+    if is_packed(path, name) {
+        let line: Packed = serde_json::from_slice(text).ok()?;
+        if let Some(session) = line.session_id {
+            s.models.insert(String::new(), session);
+        }
+        let Some((text, created)) = line.row.and_then(|r| Some((r.event_json?, r.created_at))) else {
+            return Some(());
+        };
+        let session = s.models.get("").cloned()?;
+        return add(s, &session, text.as_bytes(), created.map(|at| at as i64), out);
+    }
     let session = name.split(".jsonl").next().unwrap_or(name);
     add(s, session, text, None, out)
 }
 
 fn add(s: &mut State, session: &str, text: &[u8], stored: Option<i64>, out: &mut FileData) -> Option<()> {
     let line: Line = serde_json::from_slice(text).ok()?;
-    let named = line
-        .model_id
-        .or_else(|| Some(line.data?.get("modelId")?.as_str()?.to_owned()));
+    let named = line.model_id.or_else(|| Some(line.data.as_ref()?.get("modelId")?.as_str()?.to_owned()));
     if let Some(model) = named {
         s.models.insert(session.to_owned(), model);
     }
-    if line.kind.as_deref() != Some("message") {
-        return Some(());
-    }
-    let Some(m) = line.message.filter(|m| m.role.as_deref() == Some("assistant")) else {
-        return Some(());
+    let message = match line.kind.as_deref() {
+        Some("message") => line.message.filter(|m| m.role.as_deref() == Some("assistant")),
+        // Each time it asked a model to sum up a long session.
+        Some("custom") if line.custom_type.as_deref() == Some("openclaw.compaction-attempt") => {
+            Message::deserialize(line.data?).ok()
+        }
+        _ => None,
     };
+    let Some(m) = message else { return Some(()) };
     let Some(u) = m.usage else { return Some(()) };
     let ts = any_time(line.timestamp.as_ref())
         .or_else(|| any_time(m.timestamp.as_ref()))

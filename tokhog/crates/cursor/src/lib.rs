@@ -37,6 +37,8 @@ pub enum Error {
     /// Cursor asked to slow down.
     TooMany,
     NotAnExport,
+    /// An export, but without a request that can be read.
+    Empty,
     Other(String),
 }
 
@@ -50,6 +52,7 @@ impl fmt::Display for Error {
             ),
             Error::TooMany => write!(f, "Cursor asks to wait; try again in an hour"),
             Error::NotAnExport => write!(f, "this is not a usage file exported from Cursor"),
+            Error::Empty => write!(f, "this file has no usage that Tokhog can read"),
             Error::Other(e) => f.write_str(e),
         }
     }
@@ -69,6 +72,9 @@ pub fn import(file: &Path, folder: &Path) -> Result<PathBuf, Error> {
         return Err(Error::NotAnExport);
     }
     let text = tokhog_core::cursor_export(&fs::read_to_string(file)?).ok_or(Error::NotAnExport)?;
+    if !tokhog_core::cursor_has_usage(&text) {
+        return Err(Error::Empty);
+    }
     fs::create_dir_all(folder)?;
     // Earlier versions kept the names and addresses too.
     for old in fs::read_dir(folder)?.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "csv")) {
@@ -76,7 +82,7 @@ pub fn import(file: &Path, folder: &Path) -> Result<PathBuf, Error> {
             fs::write(&old, less)?;
         }
     }
-    let name = file.file_stem().and_then(|n| n.to_str()).unwrap_or("usage");
+    let name = short_name(file);
     // Cursor gives many exports the same name, and each can hold other days.
     for n in 1.. {
         let to = folder.join(if n == 1 { format!("{name}.csv") } else { format!("{name}-{n}.csv") });
@@ -86,10 +92,20 @@ pub fn import(file: &Path, folder: &Path) -> Result<PathBuf, Error> {
                 fs::write(&to, text)?;
                 return Ok(to);
             }
-            _ => {}
+            // Something else has that name.
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidData || to.exists() => {}
+            Err(e) => return Err(e.into()),
         }
     }
     unreachable!("some name is free")
+}
+
+/// The file's name without its ending, with room for a number behind it: systems allow
+/// 255 bytes or so.
+fn short_name(file: &Path) -> String {
+    let name = file.file_stem().and_then(|n| n.to_str()).unwrap_or("usage");
+    name.chars().take(60).collect()
 }
 
 /// Says that the team's file holds what everyone used. Versions before 0.10 also put
@@ -156,6 +172,11 @@ pub fn sync(api: &str, key: &str, email: Option<&str>, folder: &Path) -> Result<
         }
     }
 
+    // Nothing at all is more likely a problem there, or an address with other capitals,
+    // than that those days were taken back.
+    if lines.is_empty() && !old.is_empty() {
+        return Ok(0);
+    }
     // Only now that everything arrived, replace the days asked for.
     let mut text: String = old
         .lines()
@@ -423,6 +444,7 @@ mod tests {
             home: home.path().to_owned(),
             vars: Default::default(),
             folders: vec![(tokhog_core::Tool::Cursor, dir.path().to_owned())],
+            removed: vec![],
         };
         let tools = vec![tokhog_core::Tool::Cursor];
         let mut live = tokhog_core::Live::open_in(env, home.path().join("data"), tools);
@@ -451,6 +473,33 @@ mod tests {
     }
 
     #[test]
+    fn does_not_claim_to_import_what_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("in");
+        let file = dir.path().join("x.csv");
+        let head = "Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Cost\n";
+        for rows in ["", "yesterday,gpt-6.2-sol,1,2,3,4,0.5\n"] {
+            fs::write(&file, format!("{head}{rows}")).unwrap();
+            assert!(matches!(import(&file, &folder), Err(Error::Empty)));
+        }
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn an_empty_answer_does_not_undo_what_was_fetched() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        for events in [vec![event(now - 1000, 7)], vec![]] {
+            let body = json!({ "usageEvents": events, "pagination": { "hasNextPage": false } }).to_string();
+            let (api, run) = server(vec![(200, body)]);
+            sync(&api, "key", Some("Person@Example.com"), dir.path()).unwrap();
+            run.join().unwrap();
+        }
+        let file = fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(fs::read_to_string(file).unwrap().lines().count(), 1);
+    }
+
+    #[test]
     fn keeps_two_exports_of_the_same_name() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("in");
@@ -461,6 +510,20 @@ mod tests {
             import(&file, &folder).unwrap();
         }
         // The third is the first again.
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_very_long_name_is_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("in");
+        let file = dir.path().join("a".repeat(240) + ".csv");
+        for cost in [1, 2] {
+            let row = format!("\"2026-12-01T10:00:00.000Z\",\"gpt\",\"1\",\"2\",\"3\",\"4\",\"10\",\"{cost}\"");
+            let head = "Date,Model,Input (w/ Cache Write),Input (w/o Cache Write),Cache Read,Output Tokens,Total Tokens,Cost";
+            fs::write(&file, format!("{head}\n{row}\n")).unwrap();
+            import(&file, &folder).unwrap();
+        }
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
     }
 

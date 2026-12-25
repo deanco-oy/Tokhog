@@ -9,7 +9,9 @@ use crate::badge::Badge;
 use crate::hogs::{Hogs, Living, Mood};
 use crate::look::{Palette, band, bar, bold, clicked, fit, left, right, text};
 use crate::settings::Settings;
-use crate::view::{HIDDEN, Nav, is_private, money, most_used, short, tokens, unpriced};
+use crate::view::{
+    HIDDEN, Nav, bare_model, is_private, model, money, most_used, short, tokens, unpriced,
+};
 use crate::worker::{Extras, News, Week};
 
 pub const MINI: [f32; 2] = [310.0, 74.0];
@@ -98,7 +100,11 @@ fn running(ui: &mut Ui, c: &Palette, hogs: &Hogs, sessions: &[Session], decimals
             ..=0 => "just now".to_owned(),
             n => format!("{n} min ago"),
         };
-        words(ui, c, &format!("{}, {ago}, {total} in all", s.model));
+        words(
+            ui,
+            c,
+            &format!("{}, {ago}, {total} in all", model(&s.model)),
+        );
     }
     let rest = sessions.len().saturating_sub(MOST);
     if rest > 0 {
@@ -370,7 +376,7 @@ pub fn week(ui: &mut Ui, c: &Palette, week: &Week, living: &Living) {
     }
     y = bottom + 38.0;
     // Without the seller's name in front.
-    let model = week.model.rsplit('/').next().unwrap_or_default().to_owned();
+    let model = bare_model(&week.model).to_owned();
     for (what, name) in [("Most used tool", &week.tool), ("Most used model", &model)] {
         let label = left(p, pos2(x, y), what, text(14.0), c.soft);
         let room = inside.right() - label.right() - 12.0;

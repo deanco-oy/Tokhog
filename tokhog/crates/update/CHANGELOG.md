@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.11.0
+
+Your saved numbers:
+
+- Removing an added folder no longer deletes the usage kept from logs that a tool deleted. What came only from that folder stops counting, also while its drive is not connected.
+- A folder that belongs to two tools, or that is added for the wrong tool, no longer counts twice or takes usage away from the right tool.
+- `tokhog forget-deleted --tool` forgets only the tools you name. Before, it forgot all of them. Options that it would have ignored are now an error.
+- The window and the command line can run at the same time without losing usage from deleted logs.
+
+Numbers:
+
+- Kimi Code, OpenClaw, Hermes Agent and Qwen Code: also counts what the tool asks by itself, for example to shorten a long chat.
+- Hermes Agent: usage goes to the model that did the work, and stays when you delete a session.
+- OpenClaw: also reads its packed logs.
+- Cline and Pi: fixes imported tasks that counted twice, and a session folder of your own that was not found.
+- Cursor: a request that Cursor corrects later no longer counts twice, and an empty answer no longer deletes what was fetched before. Importing a file without usage now says so.
+- Knows the price of more spellings of model names.
+
+Faster:
+
+- Much less work in the background: a new log, or an answer still being written, no longer makes Tokhog go through everything again.
+- Saves only what is new instead of its whole file of many megabytes, in the window and on the command line.
+
+Window:
+
+- Tokhog Wrapped no longer prints two lines over each other on the card with your numbers.
+- Logs that change during a long read are counted right after it, and the More page and "last used" are up to date then.
+- Board shows whole dates and the names of limits, and Headline keeps long names apart from the time.
+- Dropping a Cursor file on any page shows how it went.
+- A minimized window comes back when you open it from the tray.
+
+Safer:
+
+- Reads damaged databases and folders that do not answer without getting stuck.
+- Private mode and shared pictures no longer show where a model's file lies, and private mode hides the folders you added.
+- Tokhog closes properly while the pet is on.
+
+Command line:
+
+- `tokhog sessions` fits a usual terminal, and `tokhog limits` follows `--utc`.
+
 ## 0.10.0
 
 New:

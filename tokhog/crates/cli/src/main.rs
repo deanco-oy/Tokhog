@@ -219,11 +219,12 @@ fn run(own_window: bool) -> ExitCode {
         };
     }
     if let View::Limits { ask, command_code } = view {
-        return limits(&env, ask, command_code, c.json);
+        return limits(&env, ask, command_code, &c);
     }
     if let View::ForgetDeleted { yes } = view {
-        return forget_deleted(env, yes);
+        return forget_deleted(env, yes, c);
     }
+    let zone = zone(&c);
     let kept = (!c.no_cache).then(|| env.data_dir().join("kept.bin"));
     let cache = (!c.no_cache).then(|| c.cache.unwrap_or_else(|| env.cache_dir().join("cache.bin")));
     let tools = if c.tool.is_empty() { Tool::ALL.to_vec() } else { c.tool };
@@ -244,7 +245,6 @@ fn run(own_window: bool) -> ExitCode {
         View::Providers => GroupBy::Provider,
         _ => GroupBy::Tool,
     };
-    let zone = if c.utc { TimeZone::UTC } else { TimeZone::system() };
     let filter = Filter { since: c.since, until: c.until, zone };
     let prices = Prices::bundled();
     let report = build(&scanner, &prices, by, &filter);
@@ -273,15 +273,23 @@ fn run(own_window: bool) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn forget_deleted(env: Env, yes: bool) -> ExitCode {
+fn forget_deleted(env: Env, yes: bool, c: Common) -> ExitCode {
+    // What cannot be undone must not leave out a part of what was asked.
+    if c.since.is_some() || c.until.is_some() || c.no_cache || c.json {
+        eprintln!("error: `forget-deleted` forgets whole logs; of the other options it knows only `--tool` and `--cache`");
+        return ExitCode::FAILURE;
+    }
+    let started = std::time::Instant::now();
+    let folder = env.data_dir();
     let mut scanner = Scanner::new(Options {
-        tools: Tool::ALL.to_vec(),
-        cache: Some(env.cache_dir().join("cache.bin")),
+        tools: if c.tool.is_empty() { Tool::ALL.to_vec() } else { c.tool },
+        cache: Some(c.cache.unwrap_or_else(|| env.cache_dir().join("cache.bin"))),
         kept: Some(env.data_dir().join("kept.bin")),
-        rebuild: false,
+        rebuild: c.rebuild,
         env,
     });
-    scanner.refresh();
+    let stats = scanner.refresh();
+    warn(&stats, c.stats, started.elapsed());
     let deleted = scanner.deleted();
     let logs = if deleted.logs == 1 { "log" } else { "logs" };
     let what = format!("{} deleted {logs} with {} tokens", deleted.logs, deleted.tokens);
@@ -292,17 +300,25 @@ fn forget_deleted(env: Env, yes: bool) -> ExitCode {
     }
     if yes {
         println!("Forgot {what}. A Tokhog window that is open shows this after its next start.");
+        let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path());
+        for copy in files.filter(|f| f.extension().is_some_and(|e| e == "damaged")) {
+            println!("A damaged file with such use is still in {}. Delete it if you do not need it.", copy.display());
+        }
     } else {
         println!("{what} in the totals. To forget them for good, run `tokhog forget-deleted --yes`.");
     }
     ExitCode::SUCCESS
 }
 
+fn zone(c: &Common) -> TimeZone {
+    if c.utc { TimeZone::UTC } else { TimeZone::system() }
+}
+
 fn command_code_plan(key: &str) -> Result<CommandCodePlan, &'static str> {
     CommandCodePlan::ALL.into_iter().find(|p| p.key() == key).ok_or("not one of the plans")
 }
 
-fn limits(env: &Env, ask: bool, command_code: Option<CommandCodePlan>, json: bool) -> ExitCode {
+fn limits(env: &Env, ask: bool, command_code: Option<CommandCodePlan>, c: &Common) -> ExitCode {
     // Only what is newest matters, so the cache of the other views is no help.
     let mut tools = vec![Tool::Codex];
     if command_code.is_some() {
@@ -338,7 +354,7 @@ fn limits(env: &Env, ask: bool, command_code: Option<CommandCodePlan>, json: boo
         code = ExitCode::FAILURE;
     }
     let list = live.limits();
-    let text = if json { output::limits_json(&list) } else { output::limits(&list, &TimeZone::system()) };
+    let text = if c.json { output::limits_json(&list) } else { output::limits(&list, &zone(c)) };
     let _ = std::io::stdout().write_all(text.as_bytes());
     code
 }
@@ -378,7 +394,8 @@ fn width() -> Option<usize> {
 
 fn warn(stats: &ScanStats, detailed: bool, took: std::time::Duration) {
     for e in &stats.errors {
-        eprintln!("warning: {e}");
+        // It can hold the name of a file.
+        eprintln!("warning: {}", output::shown(e, 1000));
     }
     if stats.bad_lines > 0 {
         eprintln!("warning: {} lines looked like usage but could not be read", stats.bad_lines);

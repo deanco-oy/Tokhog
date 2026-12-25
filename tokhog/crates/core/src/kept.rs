@@ -159,7 +159,7 @@ fn logs(path: &Path) -> io::Result<Vec<Log>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
         Err(e) => return Err(e),
     };
-    let wrong = || io::Error::other(format!("{} is damaged or from a newer version", path.display()));
+    let wrong = || io::Error::new(io::ErrorKind::InvalidData, format!("{} is damaged or from a newer version", path.display()));
     let mut rest = load_body(&all, VERSION).ok_or_else(wrong)?;
     let mut logs = vec![];
     while !rest.is_empty() {
@@ -184,6 +184,64 @@ pub(crate) fn load(path: &Path) -> io::Result<Kept> {
     })
 }
 
+/// What stays the same of a log's name when its tool moves it: Codex puts old ones into
+/// another folder and packs them.
+pub(crate) fn same(name: &str) -> &str {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    if file.starts_with("rollout-") { file.strip_suffix(".zst").unwrap_or(file) } else { name }
+}
+
+/// The requests of a log by their ids, to compare two with the same name.
+pub(crate) struct Sizes(HashMap<u64, u64>);
+
+impl Sizes {
+    fn of(requests: impl Iterator<Item = (u64, u64)>) -> Self {
+        let mut sizes = HashMap::new();
+        for (id, tokens) in requests {
+            let most: &mut u64 = sizes.entry(id).or_default();
+            *most = tokens.max(*most);
+        }
+        Self(sizes)
+    }
+
+    pub fn of_entry(e: &Entry) -> Self {
+        Self::of(e.data.events.iter().map(|e| (e.id, e.tokens.total())))
+    }
+
+    /// Whether nothing is lost without the other.
+    pub fn has_all(&self, other: &Self) -> bool {
+        other.0.iter().all(|(id, tokens)| self.0.get(id).is_some_and(|known| known >= tokens))
+    }
+}
+
+/// A free name for a deleted log whose own name another log has now.
+pub(crate) fn until(name: &str, e: &Entry, is_taken: impl Fn(&str) -> bool) -> String {
+    let newest = e.data.events.iter().map(|e| e.ts).max().unwrap_or_default();
+    let mut name = format!("{name} until {newest}");
+    while is_taken(&name) {
+        name.push('+');
+    }
+    name
+}
+
+/// The window and the command line both change the file. Hold this from reading it to
+/// writing it. Some network drives have no locks; there it goes without.
+fn lock(path: &Path) -> Option<fs::File> {
+    fs::create_dir_all(path.parent()?).ok()?;
+    let file = fs::File::create(path.with_extension("lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// The logs in the file. A damaged file is put aside, but one that cannot be read just
+/// now is left alone.
+fn logs_or_put_aside(path: &Path) -> io::Result<Vec<Log>> {
+    match logs(path) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => put_aside(path).map(|()| vec![]),
+        other => other,
+    }
+}
+
 /// Moves a file that cannot be read out of the way. It is no use here, but may be to
 /// someone who can. Never replaces one put aside before.
 fn put_aside(path: &Path) -> io::Result<()> {
@@ -194,32 +252,44 @@ fn put_aside(path: &Path) -> io::Result<()> {
 }
 
 /// Adds `new` and leaves out `back`. The rest of the file stays: another copy of
-/// this program can have written to it. Returns which of `new` it was told to forget;
-/// those stay forgotten.
-pub(crate) fn update(path: &Path, new: &[(&String, &Entry)], back: &HashSet<String>) -> io::Result<HashSet<String>> {
-    let old = match logs(path) {
-        Ok(logs) => logs,
-        Err(_) => {
-            put_aside(path)?;
-            vec![]
-        }
-    };
-    let tokens =
-        |l: &Log| l.requests.iter().map(|r| r.tokens[0] + r.tokens[1] + r.tokens[3] + r.tokens[4]).sum::<u64>();
-    let forgotten: HashSet<String> = (old.iter())
-        .filter(|l| l.requests.is_empty() && !back.contains(&l.name) && new.iter().any(|n| *n.0 == l.name))
-        .map(|l| l.name.clone())
-        .collect();
+/// this program can have written to it. It can also have dropped some of `known`, which
+/// should be there; those are added again. Returns which of all these it was told to
+/// forget; those stay forgotten.
+pub(crate) fn update(
+    path: &Path,
+    new: &[(&String, &Entry)],
+    known: &[(&String, &Entry)],
+    back: &HashSet<String>,
+) -> io::Result<HashSet<String>> {
+    let _lock = lock(path);
+    let old = logs_or_put_aside(path)?;
+    let there: HashSet<&str> = old.iter().filter(|l| !l.requests.is_empty()).map(|l| l.name.as_str()).collect();
+    let mut new = new.to_vec();
+    new.extend(known.iter().filter(|(name, _)| !there.contains(name.as_str()) && !back.contains(*name)));
+    let to_forget: HashSet<&str> =
+        (old.iter()).filter(|l| l.requests.is_empty() && !back.contains(&l.name)).map(|l| same(&l.name)).collect();
+    let forgotten: HashSet<String> =
+        (new.iter()).filter(|(name, _)| to_forget.contains(same(name))).map(|(name, _)| (*name).clone()).collect();
     let mut better: HashSet<&str> = forgotten.iter().map(String::as_str).collect();
+    let by_name: HashMap<&String, &Entry> = new.iter().copied().collect();
+    let names: HashSet<&str> = old.iter().map(|l| l.name.as_str()).chain(new.iter().map(|n| n.0.as_str())).collect();
+    let mut renamed: Vec<(String, &Entry)> = vec![];
     let old: Vec<&Log> = (old.iter())
         .filter(|l| !back.contains(&l.name))
         .filter(|l| {
-            l.requests.is_empty()
-                || match new.iter().find(|n| *n.0 == l.name) {
-                    Some((_, e)) if tokens(l) <= e.data.events.iter().map(|e| e.tokens.total()).sum() => false,
-                    Some((name, _)) => better.insert(name),
-                    None => true,
-                }
+            let Some(e) = by_name.get(&l.name).filter(|_| !l.requests.is_empty()) else { return true };
+            let there = Sizes::of(l.requests.iter().map(|r| {
+                let t = r.tokens;
+                (r.id, t[0].saturating_add(t[1]).saturating_add(t[3]).saturating_add(t[4]))
+            }));
+            let here = Sizes::of_entry(e);
+            if here.has_all(&there) {
+                return false;
+            }
+            if better.insert(&l.name) && !there.has_all(&here) {
+                renamed.push((until(&l.name, e, |name| names.contains(name)), e));
+            }
+            true
         })
         .collect();
     save_with(path, VERSION, |mut file| {
@@ -229,21 +299,28 @@ pub(crate) fn update(path: &Path, new: &[(&String, &Entry)], back: &HashSet<Stri
         for (name, e) in new.iter().filter(|n| !better.contains(n.0.as_str())) {
             file = postcard::to_io(&log(name, e), file).map_err(io::Error::other)?;
         }
+        for (name, e) in &renamed {
+            file = postcard::to_io(&log(name, e), file).map_err(io::Error::other)?;
+        }
         Ok(file)
     })?;
     Ok(forgotten)
 }
 
-/// Leaves only the names, of what is in the file and of `names`.
-pub(crate) fn forget(path: &Path, names: &mut HashSet<String>) -> io::Result<()> {
-    match logs(path) {
-        Ok(logs) => names.extend(logs.into_iter().map(|l| l.name)),
-        Err(_) => put_aside(path)?,
-    }
+/// Leaves only the names, of what is in the file of these tools and of `names`.
+pub(crate) fn forget(path: &Path, names: &mut HashSet<String>, tools: &[Tool]) -> io::Result<()> {
+    let _lock = lock(path);
+    let (forgotten, rest): (Vec<Log>, Vec<Log>) = logs_or_put_aside(path)?
+        .into_iter()
+        .partition(|l| l.requests.is_empty() || tools.iter().any(|t| t.key() == l.tool));
+    names.extend(forgotten.into_iter().map(|l| l.name));
     if names.is_empty() {
         return Ok(());
     }
     save_with(path, VERSION, |mut file| {
+        for l in rest.iter().filter(|l| !names.contains(&l.name)) {
+            file = postcard::to_io(l, file).map_err(io::Error::other)?;
+        }
         for name in names.iter() {
             let log = Log {
                 name: name.clone(),

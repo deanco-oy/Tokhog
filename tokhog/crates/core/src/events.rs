@@ -202,6 +202,8 @@ impl Events {
 /// Blocks at the end in which each event is compared, not only the whole.
 const OUTLINE_END: usize = 4;
 
+/// The default is that of an empty list.
+#[derive(Default)]
 pub(crate) struct Outline {
     blocks: Vec<u64>,
     end: Vec<Event>,

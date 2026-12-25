@@ -11,8 +11,9 @@ use rayon::prelude::*;
 use crate::cache::{self, Entries, Entry, Gone, Stamp};
 use crate::event::{Event, FileData, hash};
 use crate::events::{Change, Outline};
-use crate::kept;
+use crate::kept::{self, Sizes, until};
 use crate::monitor::{Monitor, OneFile};
+use crate::reach;
 use crate::read;
 use crate::sources::{self, Env, Format, State, Tool};
 
@@ -20,6 +21,8 @@ use crate::sources::{self, Env, Format, State, Tool};
 const SLICE: u64 = 32 << 20;
 /// How many files to hand to the threads at a time.
 const BATCH: usize = 256;
+/// With no more new logs than this at once, what is in them is added to the sums.
+const FEW: usize = 32;
 const SAVE_EVERY: Duration = Duration::from_secs(10);
 
 pub struct Options {
@@ -77,10 +80,14 @@ pub struct Scanner {
     entries: Entries,
     /// Differs from what the cache file holds.
     unsaved: bool,
+    /// What the cache file holds, to write only what is new.
+    saved: Option<cache::Saved>,
     /// Logs that are no longer among the deleted ones, though their file says so.
     back: HashSet<String>,
     /// Deleted logs that must not count again.
     forgotten: HashSet<String>,
+    /// Folders that did not answer at the last look. What is known of them stays.
+    silent: Vec<PathBuf>,
     /// Why the file of deleted logs could not be read, if it could not.
     kept_problem: Option<String>,
     /// How many requests are copies; `None` until they have been looked for.
@@ -92,6 +99,9 @@ pub struct Scanner {
     news: Option<Changes>,
     /// The ids and alternative ids of all requests, more or less.
     seen: Seen,
+    /// Requests of which there is surely no copy, so that they can change without a
+    /// look at all others. Only new ones: those change most.
+    alone: IdSet,
     monitor: Arc<Monitor>,
     /// What the scan under way still has to read.
     queue: Option<VecDeque<Job>>,
@@ -102,6 +112,8 @@ pub(crate) type Changes = Vec<(String, Vec<Change>)>;
 
 /// So that nothing piles up if nobody asks for the news.
 const MOST_NEWS: usize = 1000;
+/// The same for requests known to have no copy.
+const MOST_ALONE: usize = 10_000;
 
 struct Job {
     path: String,
@@ -128,7 +140,7 @@ impl Scanner {
     /// Loads the cache but reads no logs yet: nothing counts before the first
     /// [`refresh`](Self::refresh).
     pub fn new(options: Options) -> Self {
-        let (mut entries, is_old) = options.cache.as_deref().map(cache::load).unwrap_or_default();
+        let (mut entries, saved, is_old) = options.cache.as_deref().map(cache::load).unwrap_or_default();
         if options.rebuild {
             // Not dropped: some of the logs may be gone by now.
             entries.values_mut().for_each(|e| e.reader = 0);
@@ -139,24 +151,45 @@ impl Scanner {
             Some(Ok(kept)) => (kept, None),
             None => Default::default(),
         };
-        for (path, e) in kept.entries {
-            let tokens = |e: &Entry| e.data.events.iter().map(|e| e.tokens.total()).sum::<u64>();
-            if entries.get(&path).is_none_or(|known| tokens(known) < tokens(&e)) {
-                entries.insert(path, e);
+        // The file of deleted logs keeps what it has of folders taken out, in case they
+        // are added again.
+        entries.retain(|path, e| !options.env.is_out(e.tool, path));
+        let mut back = HashSet::new();
+        for (path, mut e) in kept.entries {
+            if options.env.is_out(e.tool, &path) {
+                continue;
             }
+            if let Some(known) = entries.get(&path) {
+                let (cached, deleted) = (Sizes::of_entry(known), Sizes::of_entry(&e));
+                if cached.has_all(&deleted) {
+                    continue;
+                }
+                if !deleted.has_all(&cached) {
+                    // Another log had this name after the cache was written.
+                    back.insert(path.clone());
+                    e.gone = Gone::New;
+                    let name = until(&path, &e, |name| entries.contains_key(name) || kept.forgotten.contains(name));
+                    entries.insert(name, e);
+                    continue;
+                }
+            }
+            entries.insert(path, e);
         }
-        let unsaved = options.rebuild || is_old;
+        let unsaved = options.rebuild || is_old || !back.is_empty();
         Self {
             options,
             entries,
             unsaved,
-            back: HashSet::new(),
+            saved,
+            back,
             forgotten: kept.forgotten,
             kept_problem,
+            silent: vec![],
             copies: None,
             changes: Some(vec![]),
             news: None,
             seen: Seen::default(),
+            alone: IdSet::default(),
             monitor: Arc::default(),
             queue: None,
         }
@@ -233,6 +266,8 @@ impl Scanner {
     /// Lists the files and queues those that are new or have changed.
     fn look(&mut self, first: First, stats: &mut ScanStats) {
         stats.errors.extend(self.kept_problem.clone());
+        self.silent = self.silent_folders();
+        stats.errors.extend(self.silent.iter().map(|f| format!("{}: this folder does not answer", f.display())));
         let found: Vec<(String, Found)> =
             self.find_files(&mut stats.errors).into_iter().map(|f| (key(&f.path), f)).collect();
         // Other entries belong to deleted files, or to tools not asked for.
@@ -240,28 +275,41 @@ impl Scanner {
         let tools = &self.options.tools;
         let keeps = self.options.kept.is_some();
         let before = self.entries.len();
+        let forgotten: HashSet<String> = self.forgotten.iter().map(|name| kept::same(name).to_owned()).collect();
+        let silent = &self.silent;
         self.entries.retain(|path, e| {
+            if silent.iter().any(|folder| Path::new(path).starts_with(folder)) {
+                return true;
+            }
             if !tools.contains(&e.tool) || e.gone != Gone::No || paths.contains(path.as_str()) {
                 return true;
             }
             self.unsaved = true;
             // Not deleted, only no longer looked for: the person took its folder out.
             let file = Path::new(path);
+            if self.options.env.is_out(e.tool, path) {
+                return false;
+            }
             if file.exists() && !e.tool.roots(&self.options.env).iter().any(|root| file.starts_with(root)) {
                 return false;
             }
             e.gone = Gone::New;
-            keeps && e.is_worth_keeping() && !self.forgotten.contains(path)
+            keeps && e.is_worth_keeping() && !forgotten.contains(kept::same(path))
         });
         if self.entries.len() < before {
             stats.changed = true;
             self.changes = None;
         }
+        if !forgotten.is_empty() {
+            // Those that are there again are not deleted.
+            let there: HashSet<&str> = (found.iter().map(|(path, _)| kept::same(path)))
+                .filter(|name| forgotten.contains(*name))
+                .collect();
+            let again: Vec<String> = self.forgotten.extract_if(|name| there.contains(kept::same(name))).collect();
+            self.unsaved |= !again.is_empty();
+            self.back.extend(again);
+        }
         for (path, f) in &found {
-            if self.forgotten.remove(path) {
-                self.back.insert(path.clone());
-                self.unsaved = true;
-            }
             let Some(e) = self.entries.get_mut(path).filter(|e| e.gone != Gone::No) else { continue };
             if e.gone == Gone::New && e.stamp == f.stamp {
                 e.gone = Gone::No;
@@ -274,8 +322,8 @@ impl Scanner {
                 self.back.insert(path.clone());
                 e.gone = Gone::New;
             }
-            let newest = e.data.events.iter().map(|e| e.ts).max().unwrap_or_default();
-            self.entries.insert(format!("{path} until {newest}"), e);
+            let name = until(path, &e, |name| self.entries.contains_key(name) || self.forgotten.contains(name));
+            self.entries.insert(name, e);
             self.unsaved = true;
             stats.changed = true;
             self.changes = None;
@@ -324,11 +372,35 @@ impl Scanner {
                     let format = e.tool.format(&path)?;
                     found.push((name.to_owned(), look((e.tool, path, format))?));
                 }
-                None if tools.any(|t| t.format(&path).is_some()) => return None,
-                None => {} // Some other file of the tool.
+                None => {
+                    let mut formats = tools.filter_map(|t| Some((t, t.format(&path)?)));
+                    match (formats.next(), formats.next()) {
+                        (None, _) => {} // Some other file of the tool.
+                        (Some((tool, format)), None) if self.is_plainly_new(tool, name, &path) => {
+                            found.push((name.to_owned(), look((tool, path, format))?));
+                        }
+                        _ => return None,
+                    }
+                }
             }
         }
         Some(found)
+    }
+
+    /// Whether a look at everything would do no more with this unknown log than read it.
+    fn is_plainly_new(&self, tool: Tool, name: &str, path: &Path) -> bool {
+        // Those are not looked for in all folders.
+        if matches!(tool, Tool::OpenCode | Tool::Mimo | Tool::Hermes) {
+            return false;
+        }
+        if self.forgotten.iter().any(|gone| kept::same(gone) == kept::same(name)) {
+            return false;
+        }
+        let roots = tool.roots(&self.options.env);
+        let Some(root) = roots.iter().find(|root| path.starts_with(root)) else { return false };
+        // `walk` does not follow links to folders, but a watcher may.
+        (path.ancestors().skip(1).take_while(|dir| dir != root))
+            .all(|dir| fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()))
     }
 
     fn enqueue(&mut self, found: Vec<(String, Found)>, first: First) {
@@ -359,13 +431,15 @@ impl Scanner {
         let Some(mut queue) = self.queue.take() else { return true };
         let monitor = self.monitor.clone();
         let keeps = self.options.kept.is_some();
+        // At the start, or after much happened, everything is added up anyway.
+        let lists_new = self.copies.is_some() && queue.len() <= FEW;
         let run = |(i, (mut job, old)): (usize, (Job, Option<Entry>))| {
             // The first always runs, so that every step gets somewhere.
             if i > 0 && Instant::now() >= deadline {
                 return (job, Err(old));
             }
             let file = monitor.file(job.found.tool, &job.found.path, job.left);
-            let outcome = update(&job.found, old, &file, deadline, keeps);
+            let outcome = update(&job.found, old, &file, deadline, keeps, lists_new);
             job.left = file.end(outcome.finished);
             (job, Ok(outcome))
         };
@@ -439,6 +513,7 @@ impl Scanner {
             Some(n) if !stats.changed || self.count_changes() => n,
             _ => {
                 self.news = None;
+                self.alone.clear();
                 self.seen = Seen::new(self.entries.values());
                 let copies = mark_copies(&mut self.wanted());
                 copies - self.drop_moved()
@@ -451,11 +526,18 @@ impl Scanner {
 
     /// Forgets deleted logs of which other logs have every request: they were
     /// moved. Returns how many requests they had.
+    ///
+    /// Not for tools with added folders. What has the requests now may be in one of
+    /// those, and would take them along when the person takes the folder out.
     fn drop_moved(&mut self) -> usize {
         let mut dropped = 0;
         let tools = &self.options.tools;
+        let folders = &self.options.env.folders;
         self.entries.retain(|path, e| {
-            let is_moved = e.gone != Gone::No && tools.contains(&e.tool) && !e.counts.contains(&true);
+            let is_moved = e.gone != Gone::No
+                && tools.contains(&e.tool)
+                && !e.counts.contains(&true)
+                && !folders.iter().any(|f| f.0 == e.tool);
             if is_moved {
                 dropped += e.counts.len();
                 self.unsaved = true;
@@ -478,15 +560,16 @@ impl Scanner {
         sum
     }
 
-    /// Stops counting logs that are gone, of all tools. This cannot be undone.
+    /// Stops counting logs of the chosen tools that are gone. This cannot be undone.
     pub fn forget_deleted(&mut self) -> io::Result<()> {
+        let tools = &self.options.tools;
         if let Some(path) = &self.options.kept {
-            let gone = self.entries.iter().filter(|(_, e)| e.gone != Gone::No);
+            let gone = self.entries.iter().filter(|(_, e)| e.gone != Gone::No && tools.contains(&e.tool));
             self.forgotten.extend(gone.map(|(path, _)| path.clone()));
-            kept::forget(path, &mut self.forgotten)?;
+            kept::forget(path, &mut self.forgotten, tools)?;
         }
-        self.entries.retain(|_, e| e.gone == Gone::No);
-        self.back.clear();
+        self.entries.retain(|_, e| e.gone == Gone::No || !tools.contains(&e.tool));
+        self.back.retain(|name| !self.forgotten.contains(name));
         self.unsaved = true;
         self.copies = None;
         self.changes = None;
@@ -506,15 +589,35 @@ impl Scanner {
                     return false;
                 }
             }
-            let mut alts: HashMap<u64, bool> = HashMap::new();
-            for e in changed.iter().flat_map(|c| c.old.iter().chain([&c.new])) {
-                ids.insert(e.id);
-                if e.alt != 0 {
-                    *alts.entry(e.alt).or_default() |= e.maybe_copy;
+            // Whether any with this alternative id may be a copy, and how many are new.
+            let mut alts: HashMap<u64, (bool, usize)> = HashMap::new();
+            // Of the others, nothing that tells copies apart has changed.
+            let is_open = |c: &&Change| {
+                !c.old.as_ref().is_some_and(|old| {
+                    (old.id, old.alt, old.maybe_copy) == (c.new.id, c.new.alt, c.new.maybe_copy)
+                        && self.alone.contains(&old.id)
+                })
+            };
+            ids.clear();
+            for c in changed.iter().filter(is_open) {
+                for (e, n) in c.old.iter().map(|e| (e, 0)).chain([(&c.new, 1)]) {
+                    ids.insert(e.id);
+                    if e.alt != 0 {
+                        let alt = alts.entry(e.alt).or_default();
+                        *alt = (alt.0 | e.maybe_copy, alt.1 + n);
+                    }
                 }
+            }
+            if alts.values().any(|&(maybe_copy, n)| maybe_copy && n > 1) {
+                return false;
             }
             let is_known = ids.iter().chain(alts.keys()).any(|&id| self.seen.may_have(id));
             ids.iter().chain(alts.keys()).for_each(|&id| self.seen.add(id));
+            if self.alone.len() > MOST_ALONE {
+                self.alone.clear();
+            }
+            // If one has a copy after all, everything is looked at and this forgotten.
+            self.alone.extend(&ids);
             if !is_known {
                 continue; // Mostly so. No need to look at every request.
             }
@@ -522,7 +625,7 @@ impl Scanner {
             for (other, f) in &self.entries {
                 for (i, e) in f.data.events.iter().enumerate() {
                     let same = ids.contains(&e.id)
-                        || e.alt != 0 && alts.get(&e.alt).is_some_and(|&maybe_copy| maybe_copy || e.maybe_copy);
+                        || e.alt != 0 && alts.get(&e.alt).is_some_and(|&(maybe_copy, _)| maybe_copy || e.maybe_copy);
                     if same && !(other == path && places.contains(&i)) {
                         return false;
                     }
@@ -568,7 +671,7 @@ impl Scanner {
             // First, because the cache then leaves out what is gone.
             self.save_kept()?;
             if let Some(path) = &self.options.cache {
-                cache::save(path, &self.entries)?;
+                cache::save(path, &self.entries, &mut self.saved)?;
             }
         }
         self.unsaved = false;
@@ -581,11 +684,12 @@ impl Scanner {
         if new.is_empty() && self.back.is_empty() {
             return Ok(());
         }
-        let forgotten = kept::update(path, &new, &self.back)?;
+        let known: Vec<(&String, &Entry)> = self.entries.iter().filter(|(_, e)| e.gone == Gone::Kept).collect();
+        let forgotten = kept::update(path, &new, &known, &self.back)?;
         self.back.clear();
         if !forgotten.is_empty() {
             // `forget-deleted` ran beside this one.
-            self.entries.retain(|path, e| e.gone != Gone::New || !forgotten.contains(path));
+            self.entries.retain(|path, e| e.gone == Gone::No || !forgotten.contains(path));
             self.forgotten.extend(forgotten);
             self.copies = None;
             self.changes = None;
@@ -615,6 +719,15 @@ impl Scanner {
         list.into_iter().map(|(_, e)| e).collect()
     }
 
+    fn silent_folders(&self) -> Vec<PathBuf> {
+        let env = &self.options.env;
+        let mut all: Vec<PathBuf> = self.options.tools.iter().flat_map(|t| t.roots(env)).collect();
+        all.sort();
+        all.dedup();
+        all.retain(|root| !reach::answers(root, env));
+        all
+    }
+
     fn find_files(&self, errors: &mut Vec<String>) -> Vec<Found> {
         let mut found: Vec<(Tool, PathBuf, Format)> = vec![];
         for &tool in &self.options.tools {
@@ -622,7 +735,7 @@ impl Scanner {
             let mut roots = tool.roots(&self.options.env);
             roots.sort();
             roots.dedup();
-            for root in roots {
+            for root in roots.into_iter().filter(|r| !self.silent.contains(r)) {
                 // These folders also hold large unrelated trees.
                 if matches!(tool, Tool::OpenCode | Tool::Mimo) {
                     walk(tool, &root, 1, &mut found, errors);
@@ -637,12 +750,50 @@ impl Scanner {
         }
         if !self.options.env.folders.is_empty() {
             // One added may lie around another, or be one of another tool.
-            let mut seen = HashSet::new();
-            found.retain(|(_, path, _)| seen.insert(path.clone()));
+            let mut places: HashMap<PathBuf, usize> = HashMap::new();
+            let mut each: Vec<Vec<(Tool, PathBuf, Format)>> = vec![];
+            for one in found {
+                match places.get(&one.1) {
+                    Some(&i) if each[i].iter().any(|other| other.0 == one.0) => {}
+                    Some(&i) => each[i].push(one),
+                    None => {
+                        places.insert(one.1.clone(), each.len());
+                        each.push(vec![one]);
+                    }
+                }
+            }
+            found = each.into_par_iter().filter_map(|tools| self.whose(tools)).collect();
         }
         // One by one this takes long when a virus scanner looks at every file.
         found.into_par_iter().filter_map(look).collect()
     }
+
+    /// Decides whose log it is that several tools would read.
+    fn whose(&self, mut tools: Vec<(Tool, PathBuf, Format)>) -> Option<(Tool, PathBuf, Format)> {
+        if tools.len() < 2 {
+            return tools.pop();
+        }
+        let env = &self.options.env;
+        let is_usual = |(tool, path, _): &(Tool, PathBuf, Format)| {
+            tool.usual_roots(env).iter().any(|root| path.starts_with(root))
+        };
+        let known = self.entries.get(&key(&tools[0].1)).filter(|e| !e.data.events.is_empty()).map(|e| e.tool);
+        let i = (tools.iter().position(is_usual))
+            .or_else(|| tools.iter().position(|t| Some(t.0) == known))
+            .or_else(|| tools.iter().position(|t| t.2 == Format::Lines && has_usage(t.0, &t.1)))
+            .unwrap_or(0);
+        Some(tools.swap_remove(i))
+    }
+}
+
+/// Whether the beginning of this log means something to this tool.
+fn has_usage(tool: Tool, path: &Path) -> bool {
+    let Ok(file) = File::open(path) else { return false };
+    let (mut state, mut data) = (State::new(tool), FileData::default());
+    let _ = read::lines(file.take(4 << 20), tool.filter(), false, |line| {
+        sources::line(tool, &mut state, path, line, &mut data);
+    });
+    !data.events.is_empty()
 }
 
 fn key(path: &Path) -> String {
@@ -721,7 +872,7 @@ struct Outcome {
     error: Option<String>,
 }
 
-fn update(f: &Found, mut old: Option<Entry>, file: &OneFile, deadline: Instant, keeps: bool) -> Outcome {
+fn update(f: &Found, mut old: Option<Entry>, file: &OneFile, deadline: Instant, keeps: bool, lists_new: bool) -> Outcome {
     if let Err(e) = File::open(&f.path) {
         if e.kind() == io::ErrorKind::NotFound {
             return gone(old, keeps);
@@ -746,7 +897,12 @@ fn update(f: &Found, mut old: Option<Entry>, file: &OneFile, deadline: Instant, 
             e.counts = before.counts;
             changed
         }
-        (Some(e), None) => !e.data.events.is_empty(),
+        (Some(e), None) => {
+            if lists_new {
+                outcome.changes = e.data.events.changes_since(&Outline::default());
+            }
+            !e.data.events.is_empty()
+        }
         (None, None) => false,
         _ => true,
     };
@@ -843,20 +999,42 @@ fn read_whole(f: &Found, old: Option<Entry>) -> Got {
 
 fn read_database(f: &Found, old: Option<Entry>, file: &OneFile, deadline: Instant) -> Got {
     let (known, fallback) = if old.as_ref().is_some_and(Entry::is_stale) { (None, old) } else { (old, None) };
-    let mut e = known.unwrap_or_else(|| blank(f));
+    let mut fallback = fallback;
+    let mut e = known.unwrap_or_else(|| again(f, &mut fallback));
     match sources::database(f.tool, &f.path, &mut e.state, &mut e.data, file, deadline) {
         Ok(finished) => {
+            e.grown &= !f.tool.renumbers();
             e.stamp = if finished { f.stamp } else { Stamp::default() };
             let bytes = if finished { f.stamp.size } else { 0 };
             Got { entry: Some(e), bytes, finished, error: None }
         }
         // Busy or damaged. Keep what is known and look again next time.
         Err(error) => Got {
-            entry: Some(fallback.unwrap_or(e)),
+            entry: Some(as_it_was(e, fallback)),
             bytes: f.stamp.size,
             finished: true,
             error: Some(io::Error::other(error.to_string())),
         },
+    }
+}
+
+/// A new entry for a log that has to be read from its beginning. Of some tools it goes
+/// on with what `old` knew.
+fn again(f: &Found, old: &mut Option<Entry>) -> Entry {
+    let mut e = blank(f);
+    if let Some(old) = old.as_mut().filter(|_| f.tool.takes_out()) {
+        e.data = std::mem::take(&mut old.data);
+        e.data.bad_lines = 0;
+    }
+    e
+}
+
+/// What to keep when that failed.
+fn as_it_was(e: Entry, old: Option<Entry>) -> Entry {
+    match old {
+        Some(old) if old.tool.takes_out() => Entry { data: e.data, ..old },
+        Some(old) => old,
+        None => e,
     }
 }
 
@@ -879,12 +1057,14 @@ fn blank(f: &Found) -> Entry {
 /// Reads at most about one slice, going on from where `old` ended.
 fn read_lines(f: &Found, old: Option<Entry>, progress: &OneFile) -> Got {
     let grew = old.as_ref().is_some_and(|e| {
-        !e.is_stale()
+        // What Cursor's servers told can be corrected in the middle.
+        f.tool != Tool::Cursor
+            && !e.is_stale()
             && f.stamp.size > e.stamp.size
             && File::open(&f.path).and_then(|mut file| read::mark(&mut file, e.offset)).is_ok_and(|m| m == e.mark)
     });
-    let (known, fallback) = if grew { (old, None) } else { (None, old) };
-    let mut e = known.unwrap_or_else(|| blank(f));
+    let (known, mut fallback) = if grew { (old, None) } else { (None, old) };
+    let mut e = known.unwrap_or_else(|| again(f, &mut fallback));
     let left = f.stamp.size.saturating_sub(e.offset);
     let mut limit = SLICE;
     loop {
@@ -913,7 +1093,7 @@ fn read_lines(f: &Found, old: Option<Entry>, progress: &OneFile) -> Got {
         let is_done = to_end && error.is_none();
         e.stamp = if is_done { f.stamp } else { Stamp { size: e.offset, ..Stamp::default() } };
         let entry = match error {
-            Some(_) if fallback.is_some() => fallback,
+            Some(_) if fallback.is_some() => Some(as_it_was(e, fallback)),
             Some(_) if e.offset == 0 => None,
             _ => Some(e),
         };

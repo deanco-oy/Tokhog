@@ -231,7 +231,7 @@ mod tests {
         for cut in [0, 5, 9, CHUNK + 12, CHUNK + 20, text.len()] {
             let mut seen = vec![];
             let mut take = |l: &[u8]| seen.push(String::from_utf8(l.to_vec()).unwrap());
-            let (used, result) = lines(text[..cut].as_bytes().chain(Broken), &filter, true, &mut take);
+            let (used, result) = lines(text.as_bytes()[..cut].chain(Broken), &filter, true, &mut take);
             assert!(result.is_err());
             lines(&text.as_bytes()[used as usize..], &filter, true, &mut take).1.unwrap();
             assert_eq!(seen, ["usage 1", "usage 2", "usage 3"], "{cut}");

@@ -89,7 +89,7 @@ impl Wrapped {
         let mut models: Vec<(String, u64)> = vec![];
         for (name, n) in &of_year.models {
             // Without the seller's name in front, so one model can come twice.
-            let name = name.rsplit('/').next().unwrap_or(name);
+            let name = view::bare_model(name);
             match models.iter_mut().find(|(m, _)| m == name) {
                 Some((_, sum)) => *sum += n,
                 None => models.push((name.to_owned(), *n)),
@@ -387,6 +387,7 @@ fn numbers(card: &Card, w: &Wrapped, _: Art) {
             format!("${whole}")
         }
     };
+    let mut y = 156.0;
     let (all, unpriced) = (w.totals.tokens.total(), w.totals.unpriced_tokens);
     if all > 0 && unpriced >= all {
         card.left(90.0, &short(all), bold(62.0), PLUM);
@@ -395,12 +396,13 @@ fn numbers(card: &Card, w: &Wrapped, _: Art) {
         card.left(90.0, &round(w.totals.cost), bold(62.0), PLUM);
         card.left(132.0, "at API prices", text(17.0), PLUM);
         if let Some(note) = view::unpriced(unpriced) {
-            card.left(156.0, &note, text(15.0), PLUM);
+            card.left(y, &note, text(15.0), PLUM);
+            y += 23.0;
         }
     }
     if w.totals.cache_saved > 0.0 {
         let words = format!("and {} saved by the cache", round(w.totals.cache_saved));
-        card.left(156.0, &words, text(17.0), PLUM);
+        card.left(y, &words, text(17.0), PLUM);
     }
     let count = |n: u64| group_digits(&n.to_string());
     let (_, most) = w.busiest;

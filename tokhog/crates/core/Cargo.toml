@@ -12,7 +12,7 @@ jiff = "0.2"
 memchr = "2"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 rayon = "1"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "limits"] }
 ruzstd = "0.9.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

@@ -280,7 +280,8 @@ fn table(
         // Straight to the next rows there are, however far apart they lie.
         let before = db.query_row(&format!("SELECT max(rowid) FROM {name} WHERE rowid < ?1"), [start], |r| r.get(0));
         let before: Option<i64> = before?;
-        seen.rest = before.filter(|&b| b >= from).map(|b| (from, b));
+        // Always further down: in a damaged tree the answer can be `start` again.
+        seen.rest = before.filter(|&b| b >= from && b < start).map(|b| (from, b));
         file.add((bytes * (to - start + 1) as f64 / (last as f64 - first as f64 + 1.0)) as u64);
         if seen.rest.is_some() && Instant::now() >= deadline {
             return Ok(false);

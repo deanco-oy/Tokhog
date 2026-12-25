@@ -19,6 +19,8 @@ pub const THEMES: [(ThemePreference, &str); 3] = [
 pub const CAN_ASK: [Tool; 3] = [Tool::Claude, Tool::Codex, Tool::OpenCode];
 
 pub const MAX_DECIMALS: usize = 6;
+/// A day, in seconds.
+const MAX_REFRESH: u64 = 24 * 3600;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -89,7 +91,9 @@ impl Settings {
     /// Unknown lines and names are skipped, so other versions can share the file.
     pub fn load(path: &Path) -> Self {
         let mut s = Self::default();
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+        // One damaged letter must not turn the rest off, above all private mode.
+        let text = std::fs::read(path).unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
         for (name, value) in text.lines().filter_map(|l| l.split_once('=')) {
             match name {
                 "on_top" => s.on_top = value != "false",
@@ -109,7 +113,7 @@ impl Settings {
                         .parse()
                         .map_or(s.decimals, |n: usize| n.min(MAX_DECIMALS));
                 }
-                "refresh" => s.refresh = value.parse().ok(),
+                "refresh" => s.refresh = value.parse().ok().map(|n: u64| n.min(MAX_REFRESH)),
                 "budgets" => {
                     for (budget, part) in s.budgets.iter_mut().zip(value.split(',')) {
                         *budget = part
@@ -255,5 +259,9 @@ mod tests {
         std::fs::write(&path, "decimals=900\nrefresh=auto\n").unwrap();
         assert_eq!(Settings::load(&path).decimals, MAX_DECIMALS);
         assert_eq!(Settings::load(&path).refresh, None);
+        let odd = b"private=true\nwhat_if=\xff\nrefresh=18446744073709551615\n";
+        std::fs::write(&path, odd).unwrap();
+        assert!(Settings::load(&path).private);
+        assert_eq!(Settings::load(&path).refresh, Some(MAX_REFRESH));
     }
 }

@@ -238,3 +238,91 @@ fn pi_counts_all_that_was_used_once() {
     assert_eq!(projects.rows.len(), 1);
     assert!(projects.rows[0].key.ends_with("app"));
 }
+
+#[test]
+fn a_damaged_row_number_does_not_stop_the_reading() {
+    let h = Home::new();
+    let path = h.path(".local/share/opencode/opencode.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE message(id TEXT, session_id TEXT, time_created INT, time_updated INT, data TEXT);
+         CREATE TABLE marker(x)",
+    )
+    .unwrap();
+    for n in 1..=8 {
+        let data = json!({ "role": "assistant", "modelID": "m", "tokens": { "input": n, "output": 1 } });
+        db.execute(
+            "INSERT INTO message VALUES (?1, 's', 1796000000000 + ?2, 1796000000000, ?3)",
+            (format!("id{n}"), n, data.to_string()),
+        )
+        .unwrap();
+    }
+    let root: u32 =
+        db.query_row("SELECT rootpage FROM sqlite_schema WHERE name = 'message'", [], |r| r.get(0)).unwrap();
+    drop(db);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let page = (root as usize - 1) * 4096;
+    // The first row's place is told in the page's list, and its number comes after its length.
+    let row = page + u16::from_be_bytes([bytes[page + 8], bytes[page + 9]]) as usize;
+    let number = row + if bytes[row] < 128 { 1 } else { 2 };
+    assert_eq!(bytes[number], 1);
+    bytes[number] = 2;
+    std::fs::write(&path, bytes).unwrap();
+    assert!(h.read(Tool::OpenCode).total.requests >= 7);
+}
+
+#[test]
+fn a_table_made_of_an_endless_view_is_left_alone() {
+    let h = Home::new();
+    let db = rusqlite::Connection::open(h.path(".hermes/state.db")).unwrap();
+    db.execute_batch(
+        "CREATE VIEW v AS WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c)
+            SELECT x AS id, 'm' AS model, 1796000000.0 AS started_at, 1 AS input_tokens, 1 AS output_tokens FROM c;
+         CREATE VIRTUAL TABLE sessions USING fts4(content=\"v\", id, model, started_at, input_tokens, output_tokens)",
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(h.read(Tool::Hermes).total.requests, 0);
+}
+
+#[test]
+fn endless_names_are_cut() {
+    let h = Home::new();
+    let line = json!({ "type": "assistant", "sessionId": "s", "timestamp": "2026-12-01T10:00:00.000Z", "requestId": "r",
+        "message": { "id": "m", "model": "é".repeat(100_000), "usage": { "input_tokens": 1, "output_tokens": 1 } } });
+    h.write(".claude/projects/p/s.jsonl", format!("{line}\n"));
+    let r = h.read(Tool::Claude);
+    assert_eq!(r.total.requests, 1);
+    assert_eq!(r.rows[0].key, "é".repeat(2048));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_beside_a_vibe_session_is_not_read() {
+    let h = Home::new();
+    h.write(".vibe/logs/session/s1/meta.json", r#"{"session_id":"s1","start_time":"2026-12-01T10:00:00Z"}"#);
+    let pipe = h.path(".vibe/logs/session/s1/journal/a.jsonl");
+    assert!(std::process::Command::new("mkfifo").arg(pipe).status().unwrap().success());
+    assert_eq!(h.read(Tool::Vibe).total.requests, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_place_of_settings_is_not_read() {
+    let h = Home::new();
+    let pipe = |path: &str| {
+        assert!(std::process::Command::new("mkfifo").arg(h.path(path)).status().unwrap().success());
+    };
+    pipe(".pi/agent/settings.json");
+    pipe(".cline/data/sessions/s1/s1.json");
+    h.write(".cline/data/sessions/s1/s1.messages.json", r#"{"origin":{"mode":"import"},"messages":[]}"#);
+    let env = h.env();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        Tool::Pi.roots(&env);
+        let options = Options { tools: vec![Tool::Cline], cache: None, kept: None, rebuild: false, env };
+        Scanner::new(options).refresh();
+        let _ = done.send(());
+    });
+    assert!(wait.recv_timeout(std::time::Duration::from_secs(20)).is_ok());
+}

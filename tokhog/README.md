@@ -47,7 +47,8 @@ logs. The other readers were tested on made-up sample logs only.
 
 Folders added under More folders in the window's Settings are read too, by both
 programs. They are kept in `folders.txt` beside Tokhog's other data, one
-`tool=folder` on each line. `tokhog sources` lists them.
+`tool=folder` on each line, with a `-` in front for those taken out again.
+`tokhog sources` lists them.
 
 **Needs a file or a key:** Cursor and the Grok Build desktop app, see below.
 

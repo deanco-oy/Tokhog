@@ -13,7 +13,9 @@ pub struct Home {
 
 impl Home {
     pub fn new() -> Self {
-        Self { dir: tempfile::tempdir().unwrap() }
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+        }
     }
 
     pub fn path(&self, path: &str) -> PathBuf {
@@ -32,7 +34,12 @@ impl Home {
     }
 
     pub fn env(&self) -> Env {
-        Env { home: self.dir.path().to_owned(), vars: Default::default(), folders: vec![] }
+        Env {
+            home: self.dir.path().to_owned(),
+            vars: Default::default(),
+            folders: vec![],
+            removed: vec![],
+        }
     }
 
     pub fn scanner(&self, tools: &[Tool], cache: bool) -> Scanner {
@@ -66,7 +73,11 @@ impl Home {
 }
 
 pub fn report(s: &Scanner, by: GroupBy) -> Report {
-    let filter = Filter { since: None, until: None, zone: TimeZone::UTC };
+    let filter = Filter {
+        since: None,
+        until: None,
+        zone: TimeZone::UTC,
+    };
     build(s, &Prices::bundled(), by, &filter)
 }
 

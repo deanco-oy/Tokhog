@@ -125,7 +125,7 @@ impl View {
             Group::Tools => {
                 rows((period.by_tool.iter()).map(|(t, u)| (t.title(), u, unfinished.contains(t))))
             }
-            Group::Models => rows(period.by_model.iter().map(|(m, u)| (m.as_str(), u, false))),
+            Group::Models => rows(period.by_model.iter().map(|(m, u)| (model(m), u, false))),
             Group::Projects => projects(period.by_project.iter().map(|(p, u)| {
                 let name = if p.name.is_empty() {
                     "No project"
@@ -212,8 +212,25 @@ pub fn unpriced(tokens: u64) -> Option<String> {
     (tokens > 0).then(|| format!("{} tokens have no known price", short(tokens)))
 }
 
+/// A model's name for the screen. A program that runs models on this computer can give
+/// one the place of its file as a name, which tells more than private mode may.
+pub fn model(name: &str) -> &str {
+    if is_private() { bare_model(name) } else { name }
+}
+
+/// Without the seller, or the folders, in front. For pictures, which people share.
+pub fn bare_model(name: &str) -> &str {
+    let is_mark = |c| c == '/' || c == '\\';
+    let name = name.trim_end_matches(is_mark);
+    name.rsplit(is_mark).next().unwrap_or_default()
+}
+
 /// A folder for people to read, with `~` for their own.
 pub fn folder(path: &std::path::Path, env: &core::Env) -> String {
+    // One that the person chose can have a client's name in it.
+    if is_private() && env.folders.iter().any(|(_, f)| f == path) {
+        return "a folder".into();
+    }
     match path.strip_prefix(&env.home) {
         Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
         _ if is_private() => "a folder".into(),
@@ -242,6 +259,9 @@ pub fn found(tool: core::Tool, env: &core::Env, has_folder: bool, news: &News) -
     if tool == core::Tool::Cursor {
         return "Import a usage file below to count it".into();
     }
+    if has_folder && news.reading.is_some() {
+        return "Found, its logs are being read".into();
+    }
     if has_folder {
         return "Found, but nothing in its logs to count yet".into();
     }
@@ -250,7 +270,14 @@ pub fn found(tool: core::Tool, env: &core::Env, has_folder: bool, news: &News) -
         let has = |name: &str| r.iter().any(|part| part == name);
         has("AppData") && !cfg!(windows) || has("Library") && !cfg!(target_os = "macos")
     };
-    let roots = tool.roots(env);
+    // One set by a variable can have a client's name in it too.
+    let plain = core::Env {
+        home: env.home.clone(),
+        vars: Default::default(),
+        folders: vec![],
+        removed: vec![],
+    };
+    let roots = tool.roots(if is_private() { &plain } else { env });
     let usual = roots.iter().find(|r| !is_elsewhere(r)).or(roots.first());
     let usual = usual.map(|r| folder(r, env)).unwrap_or_default();
     format!("No logs found, for example in {usual}")
@@ -637,6 +664,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_models_place_on_the_disk_is_left_out() {
+        for (name, bare) in [
+            ("gpt-5.4", "gpt-5.4"),
+            ("openai/gpt-5.4", "gpt-5.4"),
+            ("/home/me/secret/a.gguf", "a.gguf"),
+            ("C:\\Users\\me\\secret\\a.gguf", "a.gguf"),
+            ("C:\\secret\\model\\", "model"),
+            ("", ""),
+        ] {
+            assert_eq!(bare_model(name), bare);
+        }
+    }
+
+    #[test]
     fn numbers_read_well() {
         assert_eq!(group_digits("999"), "999");
         assert_eq!(group_digits("1840000"), "1,840,000");
@@ -706,6 +747,7 @@ mod tests {
             home: "/home/me".into(),
             vars: Default::default(),
             folders: vec![],
+            removed: vec![],
         };
         let mut news = News {
             snapshot: Default::default(),
@@ -726,7 +768,18 @@ mod tests {
             "No logs found, for example in ~/.local/share/opencode"
         );
         assert!(words(Cursor, false, &news).starts_with("Import"));
+        let mut own = env.clone();
+        let place = "/home/me/clients/acme/.claude".to_owned();
+        own.vars.insert("CLAUDE_CONFIG_DIR".into(), place);
+        let claude = self::core::Tool::Claude;
+        assert!(found(claude, &own, false, &news).contains("acme"));
+        set_private(true);
+        assert!(!found(claude, &own, false, &news).contains("acme"));
+        set_private(false);
         assert!(words(Codex, true, &news).contains("nothing in its logs"));
+        news.reading = Some(Default::default());
+        assert!(!words(Codex, true, &news).contains("nothing in its logs"));
+        news.reading = None;
         let day = crate::trophies::tests::day(jiff::civil::date(2025, 3, 22), Codex, 10, 9);
         news.story = Some(std::sync::Arc::new(core::Story {
             days: vec![day],

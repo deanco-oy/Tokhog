@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
 use jiff::{Timestamp, ToSpan, Zoned, civil::Date};
+use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokhog_core::{
     Answer, CommandCodePlan, Env, Filter, GroupBy, Limit, Live, Session, Snapshot, Story, Tool,
@@ -58,7 +59,8 @@ enum Ask {
     /// Something may have changed that nobody named.
     LookAtAll,
     Tools(Vec<Tool>),
-    Folders(Vec<(Tool, PathBuf)>),
+    /// Where the folders are other ones.
+    Folders(Env),
     Refresh(Option<Duration>),
     Hidden(bool),
     Extras(Option<Option<String>>),
@@ -168,9 +170,9 @@ impl Worker {
         Self { ask, news, ended }
     }
 
-    /// Looks in these folders of the person's too, beside the usual ones.
-    pub fn set_folders(&self, folders: Vec<(Tool, PathBuf)>) {
-        let _ = self.ask.send(Ask::Folders(folders));
+    /// Looks in the folders of the person's that this has, beside the usual ones.
+    pub fn set_folders(&self, env: Env) {
+        let _ = self.ask.send(Ask::Folders(env));
     }
 
     pub fn set_tools(&self, tools: Vec<Tool>) {
@@ -248,7 +250,7 @@ fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, te
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         let _ = match event {
             // Our own reading must not count as a change.
-            Ok(e) if matches!(e.kind, EventKind::Access(_)) => return,
+            Ok(e) if matches!(e.kind, EventKind::Access(_)) || is_only_a_folder(&e) => return,
             Ok(e) if !e.need_rescan() && !e.paths.is_empty() => ask.send(Ask::Changed(e.paths)),
             _ => ask.send(Ask::LookAtAll),
         };
@@ -259,6 +261,8 @@ fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, te
     let mut due = Due::default();
     let mut last = Last::default();
     let mut saved = Instant::now();
+    // While a read goes on that was left for something asked.
+    let mut busy = false;
     // Whatever was known when the window closed last time.
     tell(last.news(&mut live, Some(Reading::default())));
     loop {
@@ -270,9 +274,11 @@ fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, te
         let mut shown = begin;
         let mut changed = false;
         let mut ask = None;
-        let all = watcher.is_none() || due.is_all();
-        let mut paths = due.take(all);
-        if TELLS_LATE && !all {
+        // What changed meanwhile has to wait until that read is finished, as it may be
+        // past those files.
+        let all = !busy && (watcher.is_none() || due.is_all());
+        let mut paths = if busy { vec![] } else { due.take(all) };
+        if TELLS_LATE && !all && !busy {
             paths.extend(live.maybe_open());
         }
         // A look at a few files says nothing about the others.
@@ -321,6 +327,7 @@ fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, te
                 let _ = live.save();
             }
             last.first &= !done;
+            busy = !done;
             if done {
                 break;
             }
@@ -341,12 +348,16 @@ fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, te
                 let _ = live.save();
                 match ask {
                     Ask::Tools(new) => tools = new,
-                    Ask::Folders(new) => env.folders = new,
+                    Ask::Folders(new) => env = new,
                     _ => {}
                 }
                 live = Live::open_in(env.clone(), data_dir.clone(), tools.clone());
                 live.set_command_code_plan(command_code);
                 due.looked = None;
+                busy = false;
+                // Those were about other logs.
+                last.story = None;
+                last.extras = None;
                 tell(last.news(&mut live, Some(Reading::default())));
             }
             Some(Ask::Refresh(new)) => refresh = new,
@@ -473,6 +484,10 @@ impl Last {
 
     fn news(&mut self, live: &mut Live, reading: Option<Reading>) -> News {
         self.day = Some(Zoned::now().date());
+        if self.reading.is_some() && reading.is_none() {
+            // It was made of a part of the logs.
+            self.extras = None;
+        }
         self.reading = reading.clone();
         let limits = live.limits();
         let sessions = live.sessions(ACTIVE);
@@ -574,7 +589,7 @@ fn wait(
         until = until.min(Instant::now() + reset);
     }
     // Some may have come while reading.
-    let mut gathering = !due.paths.is_empty();
+    let mut gathering = !due.paths.is_empty() || due.looked.is_none();
     if gathering {
         until = until.min(Instant::now() + gather);
     }
@@ -593,6 +608,15 @@ fn wait(
             Err(RecvTimeoutError::Disconnected) => return Some(Ask::Quit),
         }
     }
+}
+
+/// Windows also calls a folder changed when a file is made in it, and tells of the file
+/// on its own. A new, renamed or deleted folder comes as something else.
+fn is_only_a_folder(event: &notify::Event) -> bool {
+    event.kind == EventKind::Modify(ModifyKind::Any)
+        && !event.need_rescan()
+        && !event.paths.is_empty()
+        && event.paths.iter().all(|p| p.is_dir())
 }
 
 /// Folders appear when a tool is installed and go when it is removed.
@@ -629,6 +653,7 @@ mod tests {
             home: home.to_owned(),
             vars: Default::default(),
             folders: vec![],
+            removed: vec![],
         };
         Worker::start(env, home.join("data"), tools, None, None, || {})
     }
@@ -658,6 +683,24 @@ mod tests {
         // The file is still open. A slow computer gathers changes for up to 15 seconds.
         assert_eq!(output(&worker, 20), Some(12));
         assert_eq!(output(&worker, 5), None);
+    }
+
+    #[test]
+    fn a_folder_with_a_new_file_is_no_news() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("s.jsonl");
+        fs::write(&log, "").unwrap();
+        let event = |kind, path: &Path| notify::Event::new(kind).add_path(path.to_owned());
+        let changed = EventKind::Modify(ModifyKind::Any);
+        assert!(is_only_a_folder(&event(changed, home.path())));
+        assert!(!is_only_a_folder(&event(changed, &log)));
+        assert!(!is_only_a_folder(&event(
+            changed,
+            &home.path().join("gone")
+        )));
+        let made = EventKind::Create(notify::event::CreateKind::Any);
+        assert!(!is_only_a_folder(&event(made, home.path())));
+        assert!(!is_only_a_folder(&notify::Event::new(changed)));
     }
 
     #[test]
@@ -754,5 +797,72 @@ mod tests {
         assert_eq!(output(&worker, 5), Some(5));
         drop(worker);
         assert!(home.path().join("data/cache.bin").is_file());
+    }
+
+    /// Enough to be read for a while.
+    fn much(home: &Path) {
+        let dir = home.join(".claude/projects/much");
+        fs::create_dir_all(&dir).unwrap();
+        let now = Timestamp::now().to_string();
+        for f in 0..40 {
+            let lines = (0..20_000).map(|i| line(&format!("{f}-{i}"), 1) + "\n");
+            let text = lines.collect::<String>();
+            let text = text.replace("2026-12-01T10:00:00.000Z", &now);
+            fs::write(dir.join(format!("{f}.jsonl")), text).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_changes_during_a_long_read_is_counted_after_it() {
+        let home = tempfile::tempdir().unwrap();
+        much(home.path());
+        let worker = start(home.path(), vec![Tool::Claude]);
+        let wait = Duration::from_secs(60);
+        worker.news.recv_timeout(wait).unwrap();
+        let news = worker.news.recv_timeout(wait).unwrap();
+        assert!(news.reading.is_some(), "too little to test with");
+        let log = home.path().join(".claude/projects/much/0.jsonl");
+        // The newest is read first, so this one was by now, or it is read with its end.
+        let mut file = OpenOptions::new().append(true).open(log).unwrap();
+        writeln!(file, "{}", line("late", 700_000_000)).unwrap();
+        drop(file);
+        std::thread::sleep(Duration::from_millis(100));
+        worker.set_extras(Some(None));
+        let begin = Instant::now();
+        let mut done = false;
+        loop {
+            assert!(begin.elapsed() < Duration::from_secs(100), "not counted");
+            let Ok(news) = worker.news.recv_timeout(Duration::from_secs(1)) else {
+                continue;
+            };
+            let sum = news.snapshot.all.total;
+            if news.reading.is_none() && !done {
+                done = true;
+                // Not what was known while reading.
+                let of_week = news.extras.unwrap().week.tokens;
+                assert!(of_week >= sum.input + sum.output - 700_000_010);
+            }
+            if sum.output > 700_000_000 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn other_tools_come_with_their_own_story() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude/projects/p");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("s.jsonl"), line("a", 5) + "\n").unwrap();
+        let days = |worker: &Worker| loop {
+            let news = worker.news.recv_timeout(Duration::from_secs(9)).unwrap();
+            if news.reading.is_none() {
+                break news.story.unwrap().days.len();
+            }
+        };
+        let worker = start(home.path(), vec![Tool::Codex]);
+        assert_eq!(days(&worker), 0);
+        worker.set_tools(vec![Tool::Claude]);
+        assert_eq!(days(&worker), 1);
     }
 }

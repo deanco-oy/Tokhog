@@ -88,7 +88,7 @@ fn an_open_window_agrees_with_a_new_one() {
             if dice.roll(2) == 0 {
                 // Also the same answer again with more tokens, in the same file
                 // or as a copy in another.
-                let (session, message) = (dice.roll(4), dice.roll(150));
+                let (session, message) = (dice.roll(4 + round as u64 / 10), dice.roll(150 + round as u64 * 4));
                 let side = dice.roll(4) == 0;
                 let model = ["claude-opus-5-6", "claude-sonnet-5-6", "never-heard-of"][dice.roll(3) as usize];
                 let path = home.path(&format!(".claude/projects/p/{session}.jsonl"));
@@ -140,7 +140,7 @@ fn an_open_window_agrees_with_a_new_one() {
             live.save().unwrap();
         }
         check(&mut live, &home, at);
-        if dice.roll(50) == 0 {
+        if dice.roll(10) == 0 {
             // Closed and opened again.
             live.save().unwrap();
             live = Live::open_in(home.env(), home.path("data/x").parent().unwrap().to_owned(), TOOLS.to_vec());
@@ -160,6 +160,33 @@ fn a_look_at_changed_files_finds_new_ones_too() {
     assert!(!live.step_for(&[home.path(".claude/projects/p/notes.txt")], LONG).changed);
     assert!(live.step_for(&[home.path(".claude/projects/p/b.jsonl")], LONG).changed);
     assert_eq!(live.snapshot().all.total.output, 4);
+    // Read without a look at everything, which would find the other one too.
+    home.write(".claude/projects/p/c.jsonl", format!("{}\n", line.replace("\"r\"", "\"r2\"")));
+    home.write(".claude/projects/p/d.jsonl", format!("{}\n", line.replace("\"r\"", "\"r3\"")));
+    assert!(live.step_for(&[home.path(".claude/projects/p/c.jsonl")], LONG).changed);
+    assert_eq!(live.snapshot().all.total.output, 8);
+    // One that another log has already counts once.
+    home.write(".claude/projects/p/e.jsonl", format!("{line}\n"));
+    live.step_for(&[home.path(".claude/projects/p/e.jsonl")], LONG);
+    assert_eq!(live.snapshot().all.total.output, 8);
+    live.step(LONG);
+    assert_eq!(live.snapshot().all.total.output, 12);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_log_behind_a_link_to_a_folder_is_left_out() {
+    let home = Home::new();
+    home.write(".claude/projects/p/a.jsonl", "");
+    let elsewhere = home.path("elsewhere/x").parent().unwrap().to_owned();
+    std::os::unix::fs::symlink(&elsewhere, home.path(".claude/projects/link")).unwrap();
+    let mut live = Live::open_in(home.env(), home.path("data/x").parent().unwrap().to_owned(), vec![Tool::Claude]);
+    live.refresh();
+    let line = r#"{"type":"assistant","sessionId":"s","requestId":"r","timestamp":"2026-12-01T10:00:00Z","message":{"id":"m","model":"claude-opus-5-6","usage":{"input_tokens":3,"output_tokens":4}}}"#;
+    let log = home.path(".claude/projects/link/b.jsonl");
+    fs::write(&log, format!("{line}\n")).unwrap();
+    live.step_for(&[log], LONG);
+    assert_eq!(live.snapshot().all.total.output, 0);
 }
 
 #[test]

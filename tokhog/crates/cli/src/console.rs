@@ -135,7 +135,7 @@ fn describe(s: &Status, so_far: Duration) -> String {
         // Whoever waits wants to know what for.
         if time.as_secs() >= 5 {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            text += &format!(", {} s on {name}", time.as_secs());
+            text += &format!(", {} s on {}", time.as_secs(), crate::output::shown(&name, 300));
         }
     }
     text

@@ -2,7 +2,11 @@
 
 use std::path::Path;
 
+use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags, Row, params};
+
+/// No row with usage is nearly this long, but a damaged file can claim or make one.
+const LONGEST: i32 = 256 << 20;
 
 /// Opens a database without ever writing next to it.
 pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
@@ -21,15 +25,17 @@ pub(super) fn open(path: &Path) -> rusqlite::Result<Connection> {
         let uri = format!("file:{slash}{escaped}?immutable=1");
         Connection::open_with_flags(uri, flags | OpenFlags::SQLITE_OPEN_URI)?
     };
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, LONGEST)?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     Ok(db)
 }
 
 pub(super) fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     db.query_row(
-        // Only real tables: a view can go on for ever.
+        // Only tables with pages of their own: a view can go on for ever, and so can
+        // a virtual table that reads from one.
         "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)
-            AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1 AND type = 'table')",
+            AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name = ?1 AND type = 'table' AND rootpage > 0)",
         params![table, column],
         |r| r.get(0),
     )

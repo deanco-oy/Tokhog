@@ -334,7 +334,7 @@ impl Live {
     /// not installed are left out, so ask again now and then.
     pub fn folders(&self) -> Vec<PathBuf> {
         let mut list: Vec<PathBuf> =
-            self.tools.iter().flat_map(|t| t.roots(&self.env)).filter(|p| p.is_dir()).collect();
+            self.tools.iter().flat_map(|t| t.roots(&self.env)).filter(|p| crate::reach::answers(p, &self.env) && p.is_dir()).collect();
         list.sort();
         list.dedup();
         list

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::Env;
+use super::{Env, read_small};
 use crate::event::{Event, FileData, Tokens, hash_numbers};
 use crate::num::{count, number, time_ms};
 
@@ -88,12 +88,51 @@ struct Metrics {
 struct Wrapped<'a> {
     #[serde(borrow)]
     messages: &'a RawValue,
+    origin: Option<Origin>,
+}
+
+#[derive(Deserialize)]
+struct Origin {
+    mode: Option<String>,
+}
+
+/// Until when the messages of a session taken over from another tool came from there.
+/// They are counted there. The time is in the file about the session, beside this one.
+fn imported_until(path: &Path) -> i64 {
+    #[derive(Deserialize)]
+    struct About {
+        metadata: Metadata,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Metadata {
+        imported_from: From,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct From {
+        imported_at: String,
+    }
+    let read = || {
+        let name = path.file_name()?.to_str()?.strip_suffix(".messages.json")?;
+        let text = read_small(&path.with_file_name(format!("{name}.json")), 1 << 20)?;
+        let about: About = serde_json::from_slice(&text).ok()?;
+        time_ms(&about.metadata.imported_from.imported_at)
+    };
+    read().unwrap_or(i64::MAX)
 }
 
 pub(super) fn whole(path: &Path, text: &[u8], out: &mut FileData) -> Option<()> {
+    let mut after = i64::MIN;
     let list: Vec<&RawValue> = match serde_json::from_slice(text) {
         Ok(list) => list,
-        Err(_) => serde_json::from_str(serde_json::from_slice::<Wrapped>(text).ok()?.messages.get()).ok()?,
+        Err(_) => {
+            let all: Wrapped = serde_json::from_slice(text).ok()?;
+            if all.origin.and_then(|o| o.mode).as_deref() == Some("import") {
+                after = imported_until(path);
+            }
+            serde_json::from_str(all.messages.get()).ok()?
+        }
     };
     let session = path
         .parent()
@@ -103,17 +142,20 @@ pub(super) fn whole(path: &Path, text: &[u8], out: &mut FileData) -> Option<()> 
     for raw in list {
         // Messages carry many shapes; only those with usage have to fit.
         if let Ok(m) = serde_json::from_str::<Message>(raw.get()) {
-            add(session, m, out);
+            add(session, m, after, out);
         }
     }
     Some(())
 }
 
-fn add(session: &str, m: Message, out: &mut FileData) -> Option<()> {
+fn add(session: &str, m: Message, after: i64, out: &mut FileData) -> Option<()> {
     let ts = match m.ts {
         Some(ts) => ts as i64,
         None => time_ms(m.timestamp.as_deref()?)?,
     };
+    if ts <= after {
+        return None;
+    }
     // Cline adds up these three for its own total. The last two are sums: what the
     // subagents used, and the requests of messages that are no longer in the file.
     let is_sum = matches!(m.say.as_deref(), Some("deleted_api_reqs" | "subagent_usage"));

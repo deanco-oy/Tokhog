@@ -44,13 +44,27 @@ pub struct Running {
     until: Instant,
 }
 
+/// Always the same one, because the tools remember every folder they were started in.
+/// It must be the person's own: whoever can write there can give the tools settings.
+fn place() -> PathBuf {
+    // On Windows and Macs everybody has a folder of their own for temporary files.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let given = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+        if let Some(cache) = given.or_else(|| std::env::home_dir().map(|h| h.join(".cache"))) {
+            return cache.join("tokhog/ask");
+        }
+    }
+    std::env::temp_dir().join("tokhog-ask")
+}
+
 /// Starts `program` without a window, in an empty place, so that no project's
 /// settings apply. `foreign` are beginnings of variables to leave out: they are
 /// there if this program was itself started by the tool.
 pub fn start(program: &Path, args: &[&str], foreign: &[&str], limit: Duration) -> Result<Running, Error> {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let place = std::env::temp_dir().join("tokhog-ask");
+    let place = place();
     fs::create_dir_all(&place)?;
     command.current_dir(place);
     for (name, _) in std::env::vars_os() {

@@ -75,7 +75,7 @@ Tokhog has been run on real logs from Claude Code, Codex, OpenCode and Antigravi
 
 | What | Who is contacted | When |
 | --- | --- | --- |
-| Look for a new version | GitHub | Once a day if you said yes, or when you ask. It installs only after you click |
+| Look for a new version | GitHub | At the start and once a day if you said yes, or when you ask. It installs only after you click |
 | Claude and Codex limits | Anthropic and OpenAI, through your own installed Claude Code or Codex | Every 5 minutes while you use your tools, otherwise every 30 |
 | OpenCode Go limits | opencode.ai, with a key you stored | The same |
 | Cursor team usage | api.cursor.com, with a key you stored | Only when you run `tokhog cursor sync` |

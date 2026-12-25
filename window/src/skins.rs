@@ -233,7 +233,7 @@ fn more(ui: &mut Ui, c: &Palette, name: Option<String>, nav: &mut Nav, size: f32
 
 /// The end of a model's name tells more than its start.
 fn model(name: &str) -> &str {
-    let name = name.rsplit('/').next().unwrap_or_default();
+    let name = crate::view::bare_model(name);
     name.strip_prefix("claude-").unwrap_or(name)
 }
 
@@ -306,14 +306,15 @@ fn headline(ui: &mut Ui, c: &Palette, view: &View, nav: &mut Nav) {
             let line = band(ui, 24.0);
             let name = format!("{}, {}", limit.tool, limit.window);
             let at = (nav.hogs).draw(ui.painter(), line.left_center(), 18.0, limit.tool);
-            left(ui.painter(), at, &name, bold(17.0), c.ink);
-            right(
+            let end = right(
                 ui.painter(),
                 line.right_center(),
                 &limit.resets,
                 text(16.0),
                 c.soft,
             );
+            let room = end.left() - at.x - 8.0;
+            fit(ui.painter(), at, room, &name, bold(17.0), c.ink);
             let lane = band(ui, 28.0);
             let (fill, on) = if limit.hot {
                 (c.hot, c.on_hot)
@@ -776,15 +777,7 @@ fn tiles(ui: &mut Ui, c: &Palette, view: &View, nav: &mut Nav) {
 }
 
 /// A tool, model or project that used little: its name may take two lines.
-fn small_tile(
-    ui: &Ui,
-    inside: Rect,
-    nav: &Nav,
-    row: &Row,
-    view: &View,
-    share: &str,
-    ink: Color32,
-) {
+fn small_tile(ui: &Ui, inside: Rect, nav: &Nav, row: &Row, view: &View, share: &str, ink: Color32) {
     let p = ui.painter();
     let mut y = inside.top();
     let room = |y: f32, more: f32| y + more <= inside.bottom() + 2.0;
@@ -794,7 +787,11 @@ fn small_tile(
         right(p, pos2(inside.right(), y + 9.0), share, bold(14.0), ink);
         y += 19.0;
     }
-    let words = if nav.group == Group::Models { model(&row.name) } else { &row.name };
+    let words = if nav.group == Group::Models {
+        model(&row.name)
+    } else {
+        &row.name
+    };
     // Small enough for its longest word, within reason.
     let fits = |size: f32| {
         let wide = |w: &str| p.layout_no_wrap(w.into(), bold(size), ink).size().x;
@@ -980,21 +977,12 @@ fn board(ui: &mut Ui, c: &Palette, view: &View, nav: &mut Nav) {
             );
         }
         for limit in &view.limits {
-            // Such as "Opus week", for one model only.
-            let words = limit.window.as_str();
-            let (name, window) = if let Some(name) = words.strip_suffix("week") {
-                (name, "WK".to_owned())
-            } else if let Some(name) = words.strip_suffix("month") {
-                (name, "MO".to_owned())
-            } else {
-                ("", words.replace(" hours", "H").replace(" days", "D"))
-            };
-            let tool = match name.trim() {
+            let (name, window) = short_window(&limit.window);
+            let tool = match name {
                 "" => limit.tool.split(' ').next().unwrap_or_default(),
                 name => name,
             };
-            let end = limit.brief.to_uppercase().replace("OUT ", "OUT~");
-            let end = end.replace(' ', "").replace('~', " ");
+            let end = short_end(&limit.brief);
             let color = if limit.hot { c.hot_ink } else { c.ink };
             flaps(
                 ui,
@@ -1056,6 +1044,40 @@ fn board(ui: &mut Ui, c: &Palette, view: &View, nav: &mut Nav) {
             left(ui.painter(), line.left_center(), &words, text(12.0), c.soft);
         }
     });
+}
+
+/// The model that a limit is for, if it is not for all, and its time on three flaps:
+/// "Opus" and "WK" for "Opus week".
+fn short_window(words: &str) -> (&str, String) {
+    let (rest, last) = words.rsplit_once(' ').unwrap_or(("", words));
+    let (name, window) = match last {
+        "week" => (rest, "WK".to_owned()),
+        "month" => (rest, "MO".to_owned()),
+        // "5 hours" or "3 days".
+        _ => {
+            let (name, number) = rest.rsplit_once(' ').unwrap_or(("", rest));
+            (name, number.to_owned() + &last[..last.len().min(1)])
+        }
+    };
+    // The end of a long name tells more than its start.
+    let name = if name.len() > 7 {
+        name.rsplit('-').next().unwrap_or(name)
+    } else {
+        name
+    };
+    (name, window)
+}
+
+/// When a limit ends, on twelve flaps. Of a time far away only the day fits.
+fn short_end(brief: &str) -> String {
+    let short = |words: &str| {
+        let words = words.to_uppercase().replace("OUT ", "OUT~");
+        words.replace(' ', "").replace('~', " ")
+    };
+    match brief.rsplit_once(' ') {
+        Some((day, _)) if short(brief).chars().count() > 12 => short(day),
+        _ => short(brief),
+    }
 }
 
 /// Without decimals from 100 on, to leave more flaps to the name.

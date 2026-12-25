@@ -141,6 +141,14 @@ pub fn table(by: GroupBy, report: &Report, style: &Style) -> String {
         }
         (widths, numbers_end) = measure(&rows);
     }
+    if by == GroupBy::Session
+        && let Some(w) = width.filter(|&w| w < numbers_end)
+    {
+        // Then the beginning of a session's id has to do.
+        let most = widths[2].saturating_sub(numbers_end - w).max(8);
+        rows.iter_mut().for_each(|row| row[2] = row[2].chars().take(most).collect());
+        (widths, numbers_end) = measure(&rows);
+    }
     let columns = widths.len();
     let rule = "-".repeat(numbers_end);
     // Cut off names of models, but never numbers.
@@ -184,7 +192,7 @@ pub fn table(by: GroupBy, report: &Report, style: &Style) -> String {
 }
 
 /// Without what a terminal would take for a command, and not endless.
-fn shown(text: &str, most: usize) -> String {
+pub fn shown(text: &str, most: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(most).collect()
 }
 

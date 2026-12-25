@@ -84,10 +84,31 @@ jobs:
           name: files-${{ matrix.name }}
           path: out/
           if-no-files-found: error
+  notices:
+    needs: key
+    # Apart from the job that signs, because this one runs a tool made by others.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo install cargo-about --version 0.9.3 --locked --features cli
+      - run: |
+          mkdir out
+          window/notices.sh "$PWD/out/THIRD-PARTY-NOTICES-window.txt"
+          tokhog/notices.sh "$PWD/out/THIRD-PARTY-NOTICES-command.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: notices
+          path: out/
+          if-no-files-found: error
+  # Holds the signing key and may write releases, so nothing is built or installed here
+  # but minisign.
   draft:
-    needs: [key, build]
+    needs: [key, build, notices]
     # GitHub is sometimes short of Macs. A release needs only the Windows programs.
-    if: ${{ !cancelled() && needs.key.result == 'success' }}
+    if: ${{ !cancelled() && needs.key.result == 'success' && needs.notices.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -96,15 +117,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - run: rustup update stable --no-self-update && rustup default stable
-      - run: cargo install cargo-about --locked --features cli
       - run: |
-          mkdir out
-          window/notices.sh "$PWD/out/THIRD-PARTY-NOTICES-window.txt"
-          tokhog/notices.sh "$PWD/out/THIRD-PARTY-NOTICES-command.txt"
+          mkdir out built notices
           cp LICENSE out/LICENSE.txt
-      - run: |
-          mkdir built
+          gh run download "$GITHUB_RUN_ID" --name notices --dir notices
+          cp notices/THIRD-PARTY-NOTICES-window.txt notices/THIRD-PARTY-NOTICES-command.txt out/
           gh run download "$GITHUB_RUN_ID" --name files-windows-x64 --dir built
           for name in macos-arm64 macos-x64; do
             gh run download "$GITHUB_RUN_ID" --name "files-$name" --dir built || echo "::warning::No programs for $name"
