@@ -34,7 +34,7 @@ tray icon. `measure.ps1` measures memory and processor use on Windows (untested)
 because the card's driver alone took more memory than everything else. Only the part of
 the window that changed is drawn again.
 
-Runs on Windows; not run on macOS yet. The fonts in `fonts/` are under the SIL Open Font License.
+Runs on Windows. On macOS only the tests and a start on GitHub's Intel Mac. The fonts in `fonts/` are under the SIL Open Font License.
 
 `notices.sh` writes the notices of all libraries, fonts and the price list with
 `cargo-about`; ship its result and `LICENSE` with every build.

@@ -31,13 +31,16 @@ It reads the logs those tools already keep on your computer. You need no account
 2. Download `tokhog-window-windows-x64.exe` from the [latest release](../../releases/latest) into that folder. For the command line version, take `tokhog-command-windows-x64.exe` and rename it to `tokhog.exe`.
 3. Double-click it. The first start reads all your logs, which can take a while if you have many.
 
-<!-- Remove the next paragraph once the first release is out. -->
-There is no release yet. Until then, [build it yourself](CONTRIBUTING.md#build-and-test).
-
 > [!NOTE]
 > The Windows programs are **not signed** yet, so Windows or your antivirus may warn you. Only download Tokhog from this repository. If you would rather not trust a download, build it yourself.
 
-**macOS:** the code is written with Macs in mind, but nobody has built or run it on one yet. If you try, please [tell us how it went](../../issues/new/choose).
+**macOS (early version)**
+
+GitHub builds Tokhog for Macs and tests it on an Intel Mac, but nobody has used it on a real Mac yet. The version for Apple chips has never been started. If you try one, please [tell us how it went](../../issues/new/choose).
+
+1. From the [latest release](../../releases/latest), download `tokhog-window-macos-arm64.zip` for a Mac with an Apple chip (M1 or later), or `tokhog-window-macos-x64.zip` for one with an Intel processor.
+2. Unzip it and move Tokhog to your Applications folder.
+3. Open it. It is not signed with Apple, so your Mac will refuse at first. Then open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
 
 **Linux** is not a goal for now. The code builds there and its tests pass, which is handy for contributors.
 
@@ -96,7 +99,7 @@ More about the command, its prices and its speed is in [tokhog/README.md](tokhog
 
 ## Not tested yet
 
-- Anything on macOS.
+- A real Mac, and the version for Apple chips on any Mac.
 - Updating from a real GitHub release. So far updates have only run against a pretend one.
 - OpenCode Go and Cursor team keys from real accounts.
 - Claude limits from a signed-in account.
