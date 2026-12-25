@@ -1,0 +1,240 @@
+//! What was read from logs that are gone. Tools clean up after themselves, Claude
+//! Code after a month for example, but what was used stays used.
+//!
+//! Unlike the cache, nothing can make this file again. So it has a format of its
+//! own that does not follow the other types around: when it has to change, raise
+//! the version and keep a way to read the old one.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::cache::{Entry, Gone, Stamp, load_body, save_with};
+use crate::event::{Event, FileData, Speed, Tokens};
+use crate::sources::{State, Tool, codex};
+
+const VERSION: &[u8] = b"tokhog-kept-1\n";
+
+#[derive(Serialize, Deserialize)]
+struct Log {
+    /// The path, or something else that no other log has.
+    name: String,
+    tool: String,
+    /// Codex: which thread this was, and from which it was forked.
+    thread: Option<String>,
+    parent: Option<String>,
+    strings: Vec<String>,
+    folders: Vec<(u32, u32)>,
+    /// None if the person chose to forget it. The name stays, as another copy of
+    /// this program could still know the log and would bring it back.
+    requests: Vec<Request>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    ts: i64,
+    id: u64,
+    alt: u64,
+    model: u32,
+    session: u32,
+    provider: Option<u32>,
+    /// In the order of the fields of `Tokens`.
+    tokens: [u64; 6],
+    requests: u32,
+    web_searches: u32,
+    /// 0 standard, 1 fast, 2 ultrafast, 3 flex.
+    speed: u8,
+    /// 1 `many`, 2 `us_only`, 4 `maybe_copy`.
+    flags: u8,
+    recorded_cost: Option<f64>,
+}
+
+impl From<Event> for Request {
+    fn from(e: Event) -> Self {
+        let t = e.tokens;
+        Self {
+            ts: e.ts,
+            id: e.id,
+            alt: e.alt,
+            model: e.model,
+            session: e.session,
+            provider: e.provider,
+            tokens: [t.input, t.output, t.reasoning, t.cache_read, t.cache_write, t.cache_write_1h],
+            requests: e.requests,
+            web_searches: e.web_searches,
+            speed: match e.speed {
+                Speed::Standard => 0,
+                Speed::Fast => 1,
+                Speed::Ultrafast => 2,
+                Speed::Flex => 3,
+            },
+            flags: u8::from(e.many) | u8::from(e.us_only) << 1 | u8::from(e.maybe_copy) << 2,
+            recorded_cost: e.recorded_cost,
+        }
+    }
+}
+
+impl From<Request> for Event {
+    fn from(r: Request) -> Self {
+        let [input, output, reasoning, cache_read, cache_write, cache_write_1h] = r.tokens;
+        Self {
+            ts: r.ts,
+            id: r.id,
+            alt: r.alt,
+            model: r.model,
+            session: r.session,
+            provider: r.provider,
+            tokens: Tokens { input, output, reasoning, cache_read, cache_write, cache_write_1h },
+            requests: r.requests,
+            many: r.flags & 1 != 0,
+            web_searches: r.web_searches,
+            speed: match r.speed {
+                1 => Speed::Fast,
+                2 => Speed::Ultrafast,
+                3 => Speed::Flex,
+                _ => Speed::Standard,
+            },
+            us_only: r.flags & 2 != 0,
+            maybe_copy: r.flags & 4 != 0,
+            recorded_cost: r.recorded_cost,
+        }
+    }
+}
+
+fn log(name: &str, e: &Entry) -> Log {
+    let (thread, parent) = match &e.state {
+        State::Codex(s) => (Some(s.thread.clone()), s.parent.clone()),
+        _ => (None, None),
+    };
+    Log {
+        name: name.to_owned(),
+        tool: e.tool.key().to_owned(),
+        thread,
+        parent,
+        strings: e.data.strings.clone(),
+        folders: e.data.folders.clone(),
+        requests: e.data.events.iter().map(Request::from).collect(),
+    }
+}
+
+/// `None` for a tool this version does not know, or numbers that make no sense.
+fn entry(log: Log) -> Option<(String, Entry)> {
+    let tool = Tool::ALL.into_iter().find(|t| t.key() == log.tool)?;
+    let known = |i: u32| (i as usize) < log.strings.len();
+    let is_sane = log.requests.iter().all(|r| known(r.model) && known(r.session) && r.provider.is_none_or(known))
+        && log.folders.iter().all(|f| known(f.0) && known(f.1));
+    if !is_sane {
+        return None;
+    }
+    let mut data = FileData::default();
+    data.strings = log.strings;
+    data.folders = log.folders;
+    log.requests.into_iter().for_each(|r| data.events.push(r.into()));
+    data.pack();
+    let state = match log.thread {
+        Some(thread) => State::Codex(codex::State::of(thread, log.parent)),
+        None => State::Nothing,
+    };
+    let entry = Entry {
+        tool,
+        reader: tool.reader(),
+        stamp: Stamp::default(),
+        offset: 0,
+        mark: 0,
+        state,
+        data,
+        counts: vec![],
+        grown: false,
+        gone: Gone::Kept,
+    };
+    Some((log.name, entry))
+}
+
+fn logs(path: &Path) -> io::Result<Vec<Log>> {
+    let all = match fs::read(path) {
+        Ok(all) => all,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    let wrong = || io::Error::other(format!("{} is damaged or from a newer version", path.display()));
+    let mut rest = load_body(&all, VERSION).ok_or_else(wrong)?;
+    let mut logs = vec![];
+    while !rest.is_empty() {
+        let (log, more) = postcard::take_from_bytes(rest).map_err(|_| wrong())?;
+        logs.push(log);
+        rest = more;
+    }
+    Ok(logs)
+}
+
+#[derive(Default)]
+pub(crate) struct Kept {
+    pub entries: HashMap<String, Entry>,
+    pub forgotten: HashSet<String>,
+}
+
+pub(crate) fn load(path: &Path) -> io::Result<Kept> {
+    let (forgotten, known): (Vec<Log>, Vec<Log>) = logs(path)?.into_iter().partition(|l| l.requests.is_empty());
+    Ok(Kept {
+        entries: known.into_iter().filter_map(entry).collect(),
+        forgotten: forgotten.into_iter().map(|l| l.name).collect(),
+    })
+}
+
+/// Adds `new` and leaves out `back`. The rest of the file stays: another copy of
+/// this program can have written to it.
+pub(crate) fn update(path: &Path, new: &[(&String, &Entry)], back: &HashSet<String>) -> io::Result<()> {
+    let old = match logs(path) {
+        Ok(logs) => logs,
+        // What cannot be read is no use here, but may be to someone who can.
+        Err(_) => {
+            fs::rename(path, path.with_extension("damaged"))?;
+            vec![]
+        }
+    };
+    let tokens = |l: &Log| l.requests.iter().map(|r| r.tokens[0] + r.tokens[1] + r.tokens[3] + r.tokens[4]).sum::<u64>();
+    let mut better: HashSet<&str> = HashSet::new();
+    let old: Vec<&Log> = (old.iter())
+        .filter(|l| !back.contains(&l.name))
+        .filter(|l| match new.iter().find(|n| *n.0 == l.name) {
+            Some((_, e)) if tokens(l) <= e.data.events.iter().map(|e| e.tokens.total()).sum() => false,
+            Some((name, _)) => better.insert(name),
+            None => true,
+        })
+        .collect();
+    save_with(path, VERSION, |mut file| {
+        for l in old {
+            file = postcard::to_io(l, file).map_err(io::Error::other)?;
+        }
+        for (name, e) in new.iter().filter(|n| !better.contains(n.0.as_str())) {
+            file = postcard::to_io(&log(name, e), file).map_err(io::Error::other)?;
+        }
+        Ok(file)
+    })
+}
+
+/// Leaves only the names, of what is in the file and of `names`.
+pub(crate) fn forget(path: &Path, names: &mut HashSet<String>) -> io::Result<()> {
+    names.extend(logs(path).unwrap_or_default().into_iter().map(|l| l.name));
+    if names.is_empty() {
+        return Ok(());
+    }
+    save_with(path, VERSION, |mut file| {
+        for name in names.iter() {
+            let log = Log {
+                name: name.clone(),
+                tool: String::new(),
+                thread: None,
+                parent: None,
+                strings: vec![],
+                folders: vec![],
+                requests: vec![],
+            };
+            file = postcard::to_io(&log, file).map_err(io::Error::other)?;
+        }
+        Ok(file)
+    })
+}

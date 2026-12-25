@@ -1,0 +1,12 @@
+[package]
+name = "tokhog-bench"
+description = "Generates sample logs and times the library on them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1"
+tokhog-core = { path = "../core" }

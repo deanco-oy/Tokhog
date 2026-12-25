@@ -1,0 +1,22 @@
+name: Idea
+description: Something Tokhog could do, or do better
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do that you cannot do now?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could Tokhog help?
+      description: Tokhog stays light, works offline by default and has no tracking, so ideas that fit this have the best chance.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to help?
+      options:
+        - label: I could build this or part of it.
+        - label: I could test it.

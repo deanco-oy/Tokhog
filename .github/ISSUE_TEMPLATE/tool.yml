@@ -1,0 +1,41 @@
+name: Support another tool
+description: Ask for an AI tool that Tokhog does not count yet
+labels: [new tool]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Please do not post real logs or keys.** They hold your conversations.
+  - type: input
+    id: name
+    attributes:
+      label: Name and website of the tool
+    validations:
+      required: true
+  - type: textarea
+    id: where
+    attributes:
+      label: Where does it keep its token counts?
+      description: A folder on your computer, or a link to the documentation of its usage API. "I don't know" is fine.
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: What does a record look like?
+      description: Only the structure, with made-up values and no message text.
+      render: json
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to help?
+      options:
+        - label: I use this tool and could check the numbers.
+        - label: I could write the reader.
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you send this
+      options:
+        - label: My request has no real logs, keys or other private information in it.
+          required: true

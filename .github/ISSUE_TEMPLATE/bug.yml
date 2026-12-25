@@ -1,0 +1,60 @@
+name: Something is wrong
+description: A crash, a wrong number, or something that does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for telling us. **Please do not post real logs, keys or project names.** For a screenshot, turn on private mode (the eye at the top) first.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Also say what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen too?
+      placeholder: |
+        1. Open Settings
+        2. ...
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      options:
+        - The window
+        - The command line version
+        - Both or not sure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version of Tokhog
+      description: In Settings under "About Tokhog", or `tokhog --version`.
+      placeholder: 0.8.1
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Your system
+      placeholder: Windows 11, or macOS 26 on Apple silicon
+    validations:
+      required: true
+  - type: input
+    id: tool
+    attributes:
+      label: Which AI tool is it about, if any?
+      description: With its version, if you know it.
+      placeholder: Codex 0.162.1
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you send this
+      options:
+        - label: My report has no real logs, keys or other private information in it.
+          required: true

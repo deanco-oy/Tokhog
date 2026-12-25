@@ -1,0 +1,49 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+        folder: [tokhog, window]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: ${{ matrix.folder }}
+    steps:
+      # Actions are pinned to a commit, because a tag can be moved.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked --bins
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ matrix.folder }}-${{ matrix.os }}
+          path: |
+            ${{ matrix.folder }}/target/release/tokhog
+            ${{ matrix.folder }}/target/release/tokhog.exe
+            ${{ matrix.folder }}/target/release/tokhog-window
+            ${{ matrix.folder }}/target/release/tokhog-window.exe
+  libraries:
+    # Known security problems in the libraries, from https://rustsec.org, and their licences.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo install cargo-audit cargo-deny --locked
+      - run: cargo audit
+        working-directory: tokhog
+      - run: cargo deny check
+        working-directory: window

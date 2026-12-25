@@ -1,0 +1,28 @@
+[package]
+name = "tokhog-ask"
+description = "Asks AI coding tools for the plan limits they do not write down"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jiff = "0.2"
+serde_json = "1"
+tokhog-core = { path = "../core" }
+
+# The system's own TLS, so that no C code has to be compiled in.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["gzip", "json", "native-tls-no-default"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[dev-dependencies]
+tempfile = "3"

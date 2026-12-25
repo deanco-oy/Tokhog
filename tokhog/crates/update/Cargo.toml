@@ -1,0 +1,22 @@
+[package]
+name = "tokhog-update"
+description = "Finds, checks and installs new versions of Tokhog"
+# The version of a release. The window's Cargo.toml has the same.
+version = "0.9.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+minisign-verify = "0.3"
+serde_json = "1"
+
+# The system's own TLS, like in tokhog-ask.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["gzip", "json", "native-tls-no-default"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"
