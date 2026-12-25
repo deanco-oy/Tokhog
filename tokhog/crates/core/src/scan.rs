@@ -271,6 +271,21 @@ impl Scanner {
         self.enqueue(found, first);
     }
 
+    /// The known logs that changed within this time, and all databases, whose own
+    /// time says little. Those are the ones that a tool may have open.
+    pub fn maybe_open(&self, within: Duration) -> Vec<PathBuf> {
+        let now = UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos() as i64);
+        let since = now.saturating_sub(within.as_nanos() as i64);
+        (self.entries.iter())
+            .filter(|(_, e)| e.gone == Gone::No && self.options.tools.contains(&e.tool))
+            .map(|(path, e)| (Path::new(path), e))
+            .filter(|(path, e)| {
+                e.stamp.modified_ns >= since || e.tool.format(path) == Some(Format::Sqlite)
+            })
+            .map(|(path, _)| path.to_owned())
+            .collect()
+    }
+
     /// The known logs among these files. `None` if there may be new ones.
     fn logs_among(&self, paths: &[PathBuf]) -> Option<Vec<(String, Found)>> {
         let roots: Vec<(Tool, PathBuf)> = (self.options.tools.iter())

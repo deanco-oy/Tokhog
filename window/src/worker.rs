@@ -21,8 +21,13 @@ fn gather(took: Duration) -> Duration {
 
 /// Looks without being told too, because the system can miss a change.
 fn look(took: Duration) -> Duration {
-    (took * 100).clamp(Duration::from_secs(30), Duration::from_secs(60))
+    let least = if TELLS_LATE { 10 } else { 30 };
+    (took * 100).clamp(Duration::from_secs(least), Duration::from_secs(60))
 }
+
+/// A Mac tells of a change only once the file is closed, and some tools keep their
+/// log open for hours.
+const TELLS_LATE: bool = cfg!(target_os = "macos");
 
 /// The cache can be many megabytes, and without the last hour the next start only
 /// takes a moment longer.
@@ -247,7 +252,10 @@ fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, te
         let mut changed = false;
         let mut ask = None;
         let all = watcher.is_none() || due.is_all();
-        let paths = due.take(all);
+        let mut paths = due.take(all);
+        if TELLS_LATE && !all {
+            paths.extend(live.maybe_open());
+        }
         while ask.is_none() {
             let step = if all {
                 live.step(STEP)
@@ -607,8 +615,7 @@ mod tests {
         assert_eq!(output(&worker, 5), Some(5));
         let mut file = OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(file, "{}", line("b", 7)).unwrap();
-        // Sooner than the look that happens anyway after 30 seconds. A slow computer
-        // gathers changes for up to 15.
+        // The file is still open. A slow computer gathers changes for up to 15 seconds.
         assert_eq!(output(&worker, 20), Some(12));
         assert_eq!(output(&worker, 5), None);
     }

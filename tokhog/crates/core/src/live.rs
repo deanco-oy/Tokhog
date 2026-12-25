@@ -139,6 +139,12 @@ impl Live {
         progress
     }
 
+    /// Files for [`step_for`](Self::step_for) that a tool may have open. A Mac tells of
+    /// a change only once the file is closed, so these need a look without that.
+    pub fn maybe_open(&self) -> Vec<PathBuf> {
+        self.scanner.maybe_open(Duration::from_secs(3600))
+    }
+
     /// Reads everything that was added since the last time. `changed` in the answer says
     /// whether a new [`snapshot`](Self::snapshot) can differ.
     pub fn refresh(&mut self) -> ScanStats {

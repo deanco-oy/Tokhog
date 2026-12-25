@@ -3,6 +3,7 @@
 ## 0.9.2
 
 - The first release on GitHub. From now on Tokhog can look for new versions and install them, if you allow it.
+- On a Mac, new tokens show within seconds also while a tool keeps its log open.
 
 ## 0.9.1
 

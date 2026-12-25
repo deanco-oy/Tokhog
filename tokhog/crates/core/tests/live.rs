@@ -163,6 +163,24 @@ fn a_look_at_changed_files_finds_new_ones_too() {
 }
 
 #[test]
+fn logs_that_a_tool_may_have_open_are_known() {
+    let home = Home::new();
+    home.write(".claude/projects/p/new.jsonl", "");
+    home.write(".claude/projects/p/old.jsonl", "");
+    let day_ago = std::time::SystemTime::now() - Duration::from_secs(24 * 3600);
+    let old = fs::OpenOptions::new().append(true).open(home.path(".claude/projects/p/old.jsonl")).unwrap();
+    old.set_modified(day_ago).unwrap();
+    let database = home.path(".local/share/opencode/opencode.db");
+    Connection::open(&database).unwrap().execute_batch("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);").unwrap();
+    fs::OpenOptions::new().append(true).open(&database).unwrap().set_modified(day_ago).unwrap();
+    let mut live = Live::open_in(home.env(), home.path("data/x").parent().unwrap().to_owned(), TOOLS.to_vec());
+    live.refresh();
+    let mut open = live.maybe_open();
+    open.sort();
+    assert_eq!(open, [home.path(".claude/projects/p/new.jsonl"), database]);
+}
+
+#[test]
 fn command_codes_limits_are_estimated_from_opencode_too() {
     let home = Home::new();
     let db = Connection::open(home.path(".local/share/opencode/opencode.db")).unwrap();
