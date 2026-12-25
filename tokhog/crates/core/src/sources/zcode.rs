@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use rusqlite::Row;
+
 use super::Env;
 use super::sqlite::{column_or_null, has_column, open, whole};
 use crate::event::{Event, FileData, Tokens, hash};
@@ -31,30 +33,40 @@ pub(super) fn database(path: &Path, out: &mut FileData) -> rusqlite::Result<()> 
     let newest = out.events.iter().map(|e| e.ts).max().unwrap_or(0);
     let mut query = db.prepare(&sql)?;
     let mut rows = query.query([newest - LOOK_BACK_MS])?;
+    // Some rows are met again at every look, so this is not added up.
+    let mut bad = 0;
     while let Some(r) = rows.next()? {
-        let id: String = r.get(0)?;
-        let session: Option<String> = r.get(1)?;
-        let model: Option<String> = r.get(3)?;
-        // Input includes both kinds of cached tokens.
-        let input = whole(r, 4)?;
-        let cache_read = whole(r, 6)?.min(input);
-        let cache_write = whole(r, 7)?.min(input - cache_read);
-        let event = Event {
-            ts: r.get::<_, f64>(2)? as i64,
-            id: hash(&[b"zcode", id.as_bytes()]),
-            model: out.intern(model.as_deref().unwrap_or("unknown")),
-            session: out.intern(session.as_deref().unwrap_or("unknown")),
-            tokens: Tokens {
-                input: input - cache_read - cache_write,
-                output: whole(r, 5)?,
-                cache_read,
-                cache_write,
-                ..Tokens::default()
-            },
-            requests: 1,
-            ..Event::default()
-        };
-        out.push_or_grow(event);
+        match request(r, out) {
+            Ok(event) => out.push_or_grow(event),
+            Err(_) => bad += 1,
+        }
     }
+    out.bad_lines = out.bad_lines.max(bad);
     Ok(())
+}
+
+fn request(r: &Row, out: &mut FileData) -> rusqlite::Result<Event> {
+    let id: String = r.get(0)?;
+    let session: Option<String> = r.get(1)?;
+    let model: Option<String> = r.get(3)?;
+    // Input includes both kinds of cached tokens.
+    let input = whole(r, 4)?;
+    let cache_read = whole(r, 6)?.min(input);
+    let cache_write = whole(r, 7)?.min(input - cache_read);
+    let tokens = Tokens {
+        input: input - cache_read - cache_write,
+        output: whole(r, 5)?,
+        cache_read,
+        cache_write,
+        ..Tokens::default()
+    };
+    Ok(Event {
+        ts: r.get::<_, f64>(2)? as i64,
+        id: hash(&[b"zcode", id.as_bytes()]),
+        model: out.intern(model.as_deref().unwrap_or("unknown")),
+        session: out.intern(session.as_deref().unwrap_or("unknown")),
+        tokens,
+        requests: 1,
+        ..Event::default()
+    })
 }

@@ -193,8 +193,7 @@ impl View {
 
     /// Part of all tokens that is priced, in words, if not everything is.
     pub fn unpriced(&self) -> Option<String> {
-        let n = self.total.unpriced_tokens;
-        (n > 0).then(|| format!("{} tokens have no known price", short(n)))
+        unpriced(self.total.unpriced_tokens)
     }
 
     /// What to say when there is nothing to list.
@@ -206,6 +205,55 @@ impl View {
             _ => "No usage found on this computer. Settings lists the tools it looks for.",
         }
     }
+}
+
+/// What to say beside a sum that leaves out this many tokens.
+pub fn unpriced(tokens: u64) -> Option<String> {
+    (tokens > 0).then(|| format!("{} tokens have no known price", short(tokens)))
+}
+
+/// A folder for people to read, with `~` for their own.
+pub fn folder(path: &std::path::Path, env: &core::Env) -> String {
+    match path.strip_prefix(&env.home) {
+        Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        _ if is_private() => "a folder".into(),
+        Err(_) => path.display().to_string(),
+    }
+}
+
+/// Why a tool is, or is not, among the numbers.
+pub fn found(tool: core::Tool, env: &core::Env, has_folder: bool, news: &News) -> String {
+    let used = |p: &Period| p.by_tool.iter().any(|(t, u)| *t == tool && tokens(u) > 0);
+    if used(&news.snapshot.today) {
+        return "Found, last used today".into();
+    }
+    let days = news.story.iter().flat_map(|s| &s.days);
+    if let Some(day) = days.rev().find(|d| d.tools.iter().any(|(t, _)| *t == tool)) {
+        let form = if day.date.year() == Zoned::now().year() {
+            "%-d %b"
+        } else {
+            "%-d %b %Y"
+        };
+        return format!("Found, last used {}", day.date.strftime(form));
+    }
+    if used(&news.snapshot.all) {
+        return "Found".into();
+    }
+    if tool == core::Tool::Cursor {
+        return "Import a usage file below to count it".into();
+    }
+    if has_folder {
+        return "Found, but nothing in its logs to count yet".into();
+    }
+    // Cline alone has a dozen places. One is enough of a hint, if this system has it.
+    let is_elsewhere = |r: &&std::path::PathBuf| {
+        let has = |name: &str| r.iter().any(|part| part == name);
+        has("AppData") && !cfg!(windows) || has("Library") && !cfg!(target_os = "macos")
+    };
+    let roots = tool.roots(env);
+    let usual = roots.iter().find(|r| !is_elsewhere(r)).or(roots.first());
+    let usual = usual.map(|r| folder(r, env)).unwrap_or_default();
+    format!("No logs found, for example in {usual}")
 }
 
 pub fn window(window: Window) -> String {
@@ -278,8 +326,8 @@ fn headline(limits: &[core::Limit], now: i64) -> Option<(String, String)> {
     } else {
         let small = format!("{about}At this pace, before the {window} limit resets in {left}.");
         let at = clock(at, now);
-        // "at 18:40", but "Fri 18:40".
-        let at = if at.starts_with(|c: char| c.is_ascii_digit()) {
+        // "at 18:40", but "Fri 18:40" and "14 Jan 18:40".
+        let at = if at.len() == "18:40".len() {
             format!("at {at}")
         } else {
             at
@@ -394,7 +442,8 @@ fn until(ms: i64) -> String {
     }
 }
 
-/// The time of day, with the weekday unless it is today.
+/// The time of day, with the weekday unless it is today. That would mean several days
+/// if it is most of a week away, so then with the date.
 fn clock(ms: i64, now: i64) -> String {
     let zone = TimeZone::system();
     let at = |ms| {
@@ -404,8 +453,10 @@ fn clock(ms: i64, now: i64) -> String {
     let (then, now) = (at(ms), at(now));
     let form = if then.date() == now.date() {
         "%H:%M"
-    } else {
+    } else if (then.date() - now.date()).get_days().abs() < 6 {
         "%a %H:%M"
+    } else {
+        "%-d %b %H:%M"
     };
     then.strftime(form).to_string()
 }
@@ -647,6 +698,65 @@ mod tests {
         assert!(as_of(&both, now).unwrap().starts_with("Codex as of "));
         assert!(as_of(&both[1..], now).is_none());
         assert_eq!(until(90 * 60_000), "1 h 30 m");
+    }
+
+    #[test]
+    fn tells_why_a_tool_is_missing() {
+        let env = core::Env {
+            home: "/home/me".into(),
+            vars: Default::default(),
+            folders: vec![],
+        };
+        let mut news = News {
+            snapshot: Default::default(),
+            limits: vec![],
+            sessions: vec![],
+            spikes: vec![],
+            extras: None,
+            story: None,
+            problems: vec![],
+            reading: None,
+            took: Default::default(),
+        };
+        let words = |tool, has_folder, news: &News| found(tool, &env, has_folder, news);
+        use self::core::Tool::{Codex, Cursor, OpenCode};
+        let missing = words(OpenCode, false, &news).replace('\\', "/");
+        assert_eq!(
+            missing,
+            "No logs found, for example in ~/.local/share/opencode"
+        );
+        assert!(words(Cursor, false, &news).starts_with("Import"));
+        assert!(words(Codex, true, &news).contains("nothing in its logs"));
+        let day = crate::trophies::tests::day(jiff::civil::date(2025, 3, 22), Codex, 10, 9);
+        news.story = Some(std::sync::Arc::new(core::Story {
+            days: vec![day],
+            years: vec![],
+        }));
+        assert_eq!(words(Codex, true, &news), "Found, last used 22 Mar 2025");
+    }
+
+    #[test]
+    fn a_time_far_away_has_its_date() {
+        const DAY: i64 = 24 * 3_600_000;
+        let now: Zoned = "2026-12-24T12:00:00[UTC]".parse().unwrap();
+        let now = now.timestamp().as_millisecond();
+        let is_date = |days: i64| clock(now + days * DAY, now).contains(['N', 'D', 'J']);
+        assert_eq!(clock(now, now).len(), 5);
+        assert!(![-5, -1, 1, 5].into_iter().any(is_date));
+        assert!([-40, -6, 6, 7, 21].into_iter().all(is_date));
+        let limit = core::Limit {
+            tool: core::Tool::Codex,
+            plan: None,
+            name: None,
+            window: Window::Month,
+            used_percent: 78.0,
+            began_at: Some(now - 9 * DAY),
+            resets_at: Some(now + 21 * DAY),
+            seen_at: now,
+            forecast: Forecast::RunsOut(now + 14 * DAY),
+        };
+        let (large, _) = headline(&[limit], now).unwrap();
+        assert!(large.starts_with("Codex runs out\n7 Jan "), "{large}");
     }
 
     #[test]

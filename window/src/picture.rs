@@ -28,6 +28,8 @@ pub fn render<T>(
     ctx.set_fonts(fonts);
     let mut input = RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+        // No graphics card sets a limit here.
+        max_texture_side: Some(8192),
         ..RawInput::default()
     };
     let screen = input.viewports.entry(ViewportId::ROOT).or_default();

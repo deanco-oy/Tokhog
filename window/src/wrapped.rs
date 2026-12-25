@@ -17,7 +17,7 @@ use crate::outfit::Worn;
 use crate::pen::medal;
 use crate::picture;
 use crate::trophies::{self, Trophy};
-use crate::view::{group_digits, is_private, money, short};
+use crate::view::{self, group_digits, is_private, money, short};
 
 /// A card, in points of its own. Pictures for phones often have this shape.
 pub const SIZE: Vec2 = Vec2::new(360.0, 450.0);
@@ -387,8 +387,17 @@ fn numbers(card: &Card, w: &Wrapped, _: Art) {
             format!("${whole}")
         }
     };
-    card.left(90.0, &round(w.totals.cost), bold(62.0), PLUM);
-    card.left(132.0, "at API prices", text(17.0), PLUM);
+    let (all, unpriced) = (w.totals.tokens.total(), w.totals.unpriced_tokens);
+    if all > 0 && unpriced >= all {
+        card.left(90.0, &short(all), bold(62.0), PLUM);
+        card.left(132.0, "tokens without a known price", text(17.0), PLUM);
+    } else {
+        card.left(90.0, &round(w.totals.cost), bold(62.0), PLUM);
+        card.left(132.0, "at API prices", text(17.0), PLUM);
+        if let Some(note) = view::unpriced(unpriced) {
+            card.left(156.0, &note, text(15.0), PLUM);
+        }
+    }
     if w.totals.cache_saved > 0.0 {
         let words = format!("and {} saved by the cache", round(w.totals.cache_saved));
         card.left(156.0, &words, text(17.0), PLUM);

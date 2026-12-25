@@ -166,8 +166,9 @@ fn run(own_window: bool) -> ExitCode {
     let cli = Cli::parse();
     let c = cli.common;
     let view = cli.view.unwrap_or(View::Daily);
-    let env = Env::current();
+    let mut env = Env::current();
     env.move_old_data();
+    env.load_folders();
     update::clean_up();
     if let View::Changelog = view {
         // A closed pipe is not an error.

@@ -102,6 +102,30 @@ fn shows_the_last_30_days_unless_asked() {
 }
 
 #[test]
+fn a_narrow_terminal_cuts_names_but_no_numbers() {
+    // The width is only used for a person, so this asks the table itself.
+    let long = "a-model-with-a-name-that-goes-on-and-on-and-on-and-on-and-on";
+    let home = home();
+    let line = json!({ "sessionId": "s", "timestamp": "2026-12-02T10:00:00Z", "requestId": "r", "message":
+        { "id": "m", "model": long, "usage": { "input_tokens": 1, "output_tokens": 1 } } });
+    std::fs::write(home.path().join(".claude/projects/p/more.jsonl"), line.to_string() + "\n").unwrap();
+    if cfg!(target_os = "linux") {
+        // `script` gives the program a terminal.
+        let program = env!("CARGO_BIN_EXE_tokhog");
+        let out = std::process::Command::new("script")
+            .args(["-qec", &format!("{program} sessions --utc"), "/dev/null"])
+            .env("HOME", home.path())
+            .env("COLUMNS", "40")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .output();
+        let Ok(out) = out else { return }; // Not installed.
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.contains("Total") && !out.contains(long), "{out}");
+    }
+}
+
+#[test]
 fn takes_over_the_folder_from_before_the_name() {
     let home = home();
     // The first run makes the folder; put it back under its old name.
@@ -116,7 +140,7 @@ fn takes_over_the_folder_from_before_the_name() {
 
 fn env_of(home: &std::path::Path) -> tokhog_core::Env {
     let local = home.join("local").to_string_lossy().into_owned();
-    tokhog_core::Env { home: home.to_owned(), vars: [("LOCALAPPDATA".to_owned(), local)].into() }
+    tokhog_core::Env { home: home.to_owned(), vars: [("LOCALAPPDATA".to_owned(), local)].into(), folders: vec![] }
 }
 
 #[test]

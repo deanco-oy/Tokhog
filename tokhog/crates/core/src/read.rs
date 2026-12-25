@@ -41,19 +41,25 @@ impl LineFilter {
 /// Feeds the matching lines of `src` to `on_line` and returns how many bytes
 /// were used up. A last line that is still being written is left for next time.
 /// `to_end` says that nothing follows `src`, so its last line may be whole even
-/// without a newline.
+/// without a newline. When `src` cannot be read to its end, the bytes are those of
+/// the lines handed over until then, so that reading can go on behind them.
 pub(crate) fn lines(
     mut src: impl Read,
     filter: &LineFilter,
     to_end: bool,
     mut on_line: impl FnMut(&[u8]),
-) -> io::Result<u64> {
+) -> (u64, io::Result<()>) {
     let mut buf = Vec::with_capacity(CHUNK);
     let mut used = 0u64;
+    // Up to the end of the last line that is done with.
+    let mut done = 0u64;
     let mut skipping = false;
     loop {
         let before = buf.len();
-        let got = src.by_ref().take(CHUNK as u64).read_to_end(&mut buf)?;
+        let got = match src.by_ref().take(CHUNK as u64).read_to_end(&mut buf) {
+            Ok(got) => got,
+            Err(e) => return (done, Err(e)),
+        };
         if got == 0 {
             break;
         }
@@ -67,6 +73,7 @@ pub(crate) fn lines(
             };
             filter.each(&buf[start..end], &mut on_line);
             used += end as u64;
+            done = used;
             buf.drain(..end);
         }
         if buf.len() > LONGEST || skipping {
@@ -80,7 +87,7 @@ pub(crate) fn lines(
         filter.each(&buf, &mut on_line);
         used += buf.len() as u64;
     }
-    Ok(used)
+    (used, Ok(()))
 }
 
 /// Unpacks a file of several zstd frames, one after the other. Tools add a
@@ -88,11 +95,13 @@ pub(crate) fn lines(
 pub(crate) struct Unzstd<R: io::BufRead> {
     decoder: Option<ruzstd::decoding::FrameDecoder>,
     src: R,
+    /// Whether something at the end could not be unpacked.
+    pub cut: bool,
 }
 
 impl<R: io::BufRead> Unzstd<R> {
     pub fn new(src: R) -> Self {
-        Self { decoder: None, src }
+        Self { decoder: None, src, cut: false }
     }
 }
 
@@ -106,6 +115,7 @@ impl<R: io::BufRead> Read for Unzstd<R> {
                 }
                 let mut d = FrameDecoder::new();
                 if d.init(&mut self.src).is_err() {
+                    self.cut = true;
                     return Ok(0);
                 }
                 self.decoder = Some(d);
@@ -114,6 +124,7 @@ impl<R: io::BufRead> Read for Unzstd<R> {
             while d.can_collect() == 0 && !d.is_finished() {
                 if d.decode_blocks(&mut self.src, BlockDecodingStrategy::UptoBlocks(1)).is_err() {
                     // Cut off in the middle: what came before still counts.
+                    self.cut = true;
                     return Ok(0);
                 }
             }
@@ -154,7 +165,8 @@ mod tests {
         let used = lines(text.as_bytes(), &LineFilter::new(&["usage", "model"]), true, |l| {
             seen.push(String::from_utf8(l.to_vec()).unwrap())
         });
-        (seen, used.unwrap())
+        used.1.unwrap();
+        (seen, used.0)
     }
 
     #[test]
@@ -203,6 +215,26 @@ mod tests {
             seen.push(String::from_utf8(l.to_vec()).unwrap());
         });
         assert_eq!(seen, ["model 1", "model 2"]);
-        assert_eq!(used.unwrap(), long + 8 + 5 + 6 + 8);
+        assert_eq!(used.0, long + 8 + 5 + 6 + 8);
+    }
+
+    #[test]
+    fn after_an_error_it_can_go_on_behind_the_last_line() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("bad block"))
+            }
+        }
+        let text = format!("usage 1\n{}\nusage 2\nusage 3\n", "x".repeat(CHUNK));
+        let filter = LineFilter::new(&["usage"]);
+        for cut in [0, 5, 9, CHUNK + 12, CHUNK + 20, text.len()] {
+            let mut seen = vec![];
+            let mut take = |l: &[u8]| seen.push(String::from_utf8(l.to_vec()).unwrap());
+            let (used, result) = lines(text[..cut].as_bytes().chain(Broken), &filter, true, &mut take);
+            assert!(result.is_err());
+            lines(&text.as_bytes()[used as usize..], &filter, true, &mut take).1.unwrap();
+            assert_eq!(seen, ["usage 1", "usage 2", "usage 3"], "{cut}");
+        }
     }
 }

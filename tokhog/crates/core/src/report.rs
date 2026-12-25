@@ -160,7 +160,8 @@ pub(crate) fn cost(tool: Tool, price: Option<ModelPrice>, e: &Event) -> Option<f
     match tool {
         // Runs on the person's own computer.
         Tool::LmStudio => Some(0.0),
-        _ => price.map(|p| p.cost(e)).or(e.recorded_cost),
+        // A tool that writes 0 for a model without a price does not know it either.
+        _ => price.map(|p| p.cost(e)).or(e.recorded_cost.filter(|&c| c > 0.0)),
     }
 }
 

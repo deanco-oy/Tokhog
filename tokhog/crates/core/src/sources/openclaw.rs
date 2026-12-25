@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use rusqlite::Row;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -152,22 +153,30 @@ pub(super) fn database(path: &Path, s: &mut State, out: &mut FileData) -> rusqli
     );
     let mut query = db.prepare(&sql)?;
     let mut rows = query.query([s.newest])?;
-    while let Some(r) = rows.next()? {
-        let session: String = r.get(0)?;
-        let created = r.get::<_, f64>(3)? as i64;
-        s.newest = s.newest.max(created);
+    let one = |r: &Row| -> rusqlite::Result<(String, i64, Option<Vec<u8>>)> {
         let text = match r.get::<_, Option<String>>(1)? {
             Some(text) => Some(text.into_bytes()),
             None => r.get::<_, Option<Vec<u8>>>(2)?.and_then(|z| unpack(&z)),
         };
+        Ok((r.get(0)?, r.get::<_, f64>(3)? as i64, text))
+    };
+    // Some rows are met again at every look, so this is not added up.
+    let mut bad = 0;
+    while let Some(r) = rows.next()? {
+        let Ok((session, created, text)) = one(r) else {
+            bad += 1;
+            continue;
+        };
+        s.newest = s.newest.max(created);
         // Lines without usage come in many shapes and need not fit.
         if let Some(text) = text
             && WORDS.iter().any(|w| memchr::memmem::find(&text, w.as_bytes()).is_some())
             && add(s, &session, &text, Some(created), out).is_none()
         {
-            out.bad_lines += 1;
+            bad += 1;
         }
     }
+    out.bad_lines = out.bad_lines.max(bad);
     Ok(())
 }
 

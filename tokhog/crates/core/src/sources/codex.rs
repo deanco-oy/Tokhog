@@ -18,7 +18,7 @@ use serde_json::value::RawValue;
 
 use super::Env;
 use crate::event::{Event, FileData, Reading, Speed, Tokens, hash, hash_numbers};
-use crate::num::{count, time_ms};
+use crate::num::{count, maybe_count, time_ms};
 
 pub(super) const WORDS: &[&str] = &[
     "\"token_count\"",
@@ -211,10 +211,13 @@ struct Limits<'a> {
 #[derive(Deserialize)]
 struct Window {
     used_percent: f64,
-    window_minutes: Option<u32>,
-    resets_at: Option<i64>,
+    #[serde(default, deserialize_with = "maybe_count")]
+    window_minutes: Option<u64>,
+    #[serde(default, deserialize_with = "maybe_count")]
+    resets_at: Option<u64>,
     /// Instead of `resets_at` in versions from 2025.
-    resets_in_seconds: Option<i64>,
+    #[serde(default, deserialize_with = "maybe_count")]
+    resets_in_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -295,8 +298,8 @@ fn read_limits(ts: i64, l: &Limits, out: &mut FileData) {
     let name = l.limit_name.as_deref().map(|n| out.intern(n));
     let plan = l.plan_type.as_deref().map(|p| out.intern(p));
     for w in [&l.primary, &l.secondary].into_iter().flatten() {
-        let resets_at = w.resets_at.map(|s| s * 1000).or(w.resets_in_seconds.map(|s| ts + s * 1000));
-        if let (Some(minutes), Some(resets_at)) = (w.window_minutes, resets_at) {
+        let resets_at = w.resets_at.map(|s| s as i64 * 1000).or(w.resets_in_seconds.map(|s| ts + s as i64 * 1000));
+        if let (Some(minutes), Some(resets_at)) = (w.window_minutes.and_then(|m| m.try_into().ok()), resets_at) {
             let used = w.used_percent as f32;
             out.read_limit(Reading { first: ts, last: ts, limit, name, plan, minutes, used, resets_at });
         }

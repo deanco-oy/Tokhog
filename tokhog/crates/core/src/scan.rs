@@ -81,6 +81,8 @@ pub struct Scanner {
     back: HashSet<String>,
     /// Deleted logs that must not count again.
     forgotten: HashSet<String>,
+    /// Why the file of deleted logs could not be read, if it could not.
+    kept_problem: Option<String>,
     /// How many requests are copies; `None` until they have been looked for.
     copies: Option<usize>,
     /// What changed since then; `None` if that was too much to list.
@@ -132,7 +134,11 @@ impl Scanner {
             entries.values_mut().for_each(|e| e.reader = 0);
         }
         // One that cannot be read is put aside when there is something to write.
-        let kept = options.kept.as_deref().and_then(|path| kept::load(path).ok()).unwrap_or_default();
+        let (kept, kept_problem) = match options.kept.as_deref().map(kept::load) {
+            Some(Err(e)) => (Default::default(), Some(format!("{e}; use from deleted logs may be missing"))),
+            Some(Ok(kept)) => (kept, None),
+            None => Default::default(),
+        };
         for (path, e) in kept.entries {
             let tokens = |e: &Entry| e.data.events.iter().map(|e| e.tokens.total()).sum::<u64>();
             if entries.get(&path).is_none_or(|known| tokens(known) < tokens(&e)) {
@@ -146,6 +152,7 @@ impl Scanner {
             unsaved,
             back: HashSet::new(),
             forgotten: kept.forgotten,
+            kept_problem,
             copies: None,
             changes: Some(vec![]),
             news: None,
@@ -225,6 +232,7 @@ impl Scanner {
 
     /// Lists the files and queues those that are new or have changed.
     fn look(&mut self, first: First, stats: &mut ScanStats) {
+        stats.errors.extend(self.kept_problem.clone());
         let found: Vec<(String, Found)> =
             self.find_files(&mut stats.errors).into_iter().map(|f| (key(&f.path), f)).collect();
         // Other entries belong to deleted files, or to tools not asked for.
@@ -236,8 +244,13 @@ impl Scanner {
             if !tools.contains(&e.tool) || e.gone != Gone::No || paths.contains(path.as_str()) {
                 return true;
             }
-            e.gone = Gone::New;
             self.unsaved = true;
+            // Not deleted, only no longer looked for: the person took its folder out.
+            let file = Path::new(path);
+            if file.exists() && !e.tool.roots(&self.options.env).iter().any(|root| file.starts_with(root)) {
+                return false;
+            }
+            e.gone = Gone::New;
             keeps && e.is_worth_keeping() && !self.forgotten.contains(path)
         });
         if self.entries.len() < before {
@@ -568,8 +581,15 @@ impl Scanner {
         if new.is_empty() && self.back.is_empty() {
             return Ok(());
         }
-        kept::update(path, &new, &self.back)?;
+        let forgotten = kept::update(path, &new, &self.back)?;
         self.back.clear();
+        if !forgotten.is_empty() {
+            // `forget-deleted` ran beside this one.
+            self.entries.retain(|path, e| e.gone != Gone::New || !forgotten.contains(path));
+            self.forgotten.extend(forgotten);
+            self.copies = None;
+            self.changes = None;
+        }
         for e in self.entries.values_mut().filter(|e| e.gone == Gone::New) {
             e.gone = Gone::Kept;
         }
@@ -614,6 +634,11 @@ impl Scanner {
                     walk(tool, &root, usize::MAX, &mut found, errors);
                 }
             }
+        }
+        if !self.options.env.folders.is_empty() {
+            // One added may lie around another, or be one of another tool.
+            let mut seen = HashSet::new();
+            found.retain(|(_, path, _)| seen.insert(path.clone()));
         }
         // One by one this takes long when a virus scanner looks at every file.
         found.into_par_iter().filter_map(look).collect()
@@ -699,18 +724,14 @@ struct Outcome {
 fn update(f: &Found, mut old: Option<Entry>, file: &OneFile, deadline: Instant, keeps: bool) -> Outcome {
     if let Err(e) = File::open(&f.path) {
         if e.kind() == io::ErrorKind::NotFound {
-            // Gone between listing and reading.
-            let known = old.is_some();
-            let entry = old.filter(|e| keeps && e.is_worth_keeping()).map(|e| Entry { gone: Gone::New, ..e });
-            let changed = known && entry.is_none();
-            return Outcome { entry, read: false, changed, changes: None, bytes: 0, finished: true, error: None };
+            return gone(old, keeps);
         }
         // Locked for the moment, perhaps. Keep what is known.
         let error = Some(e.to_string());
         return Outcome { entry: old, read: true, changed: false, changes: None, bytes: 0, finished: true, error };
     }
     let before = old.as_mut().map(Before::of);
-    let mut outcome = read(f, old.filter(|e| !e.is_stale()), file, deadline);
+    let mut outcome = read(f, old, file, deadline, keeps);
     if let Some(e) = &mut outcome.entry {
         e.data.pack();
     }
@@ -753,45 +774,89 @@ impl Before {
     }
 }
 
-fn read(f: &Found, old: Option<Entry>, file: &OneFile, deadline: Instant) -> Outcome {
-    let result = match f.format {
+/// What reading a file came to.
+struct Got {
+    /// What is known of it now. After an error, at least what was known before.
+    entry: Option<Entry>,
+    bytes: u64,
+    finished: bool,
+    error: Option<io::Error>,
+}
+
+fn read(f: &Found, old: Option<Entry>, file: &OneFile, deadline: Instant, keeps: bool) -> Outcome {
+    let Got { entry, bytes, finished, error } = match f.format {
         Format::Lines => read_lines(f, old, file),
-        Format::ZstdLines => read_zstd(f, file),
-        // They are a few megabytes at most, and all of one is held in memory.
-        Format::Whole if f.stamp.size > 256 << 20 => Err(io::Error::other("too large to be a log")),
-        Format::Whole => fs::read(&f.path).map(|text| {
-            let mut e = blank(f);
-            sources::whole(f.tool, &f.path, &text, &mut e.data);
-            (e, text.len() as u64, true)
-        }),
-        Format::Sqlite => {
-            let mut e = old.unwrap_or_else(|| blank(f));
-            let mut finished = true;
-            let mut error = None;
-            match sources::database(f.tool, &f.path, &mut e.state, &mut e.data, file, deadline) {
-                Ok(done) => {
-                    finished = done;
-                    e.stamp = if done { f.stamp } else { Stamp::default() };
-                }
-                // Busy or damaged. Keep what is known and look again next time.
-                Err(e) => error = Some(e.to_string()),
-            }
-            let bytes = if finished { f.stamp.size } else { 0 };
-            return Outcome { entry: Some(e), read: true, changed: true, changes: None, bytes, finished, error };
+        Format::ZstdLines => read_zstd(f, old, file),
+        Format::Whole => read_whole(f, old),
+        Format::Sqlite => read_database(f, old, file, deadline),
+    };
+    match error {
+        Some(e) if e.kind() == io::ErrorKind::NotFound => gone(entry, keeps),
+        error => {
+            let error = error.map(|e| e.to_string());
+            Outcome { entry, read: true, changed: true, changes: None, bytes, finished, error }
+        }
+    }
+}
+
+/// Deleted between listing and reading: nothing to report.
+fn gone(old: Option<Entry>, keeps: bool) -> Outcome {
+    let known = old.is_some();
+    let entry = old.filter(|e| keeps && e.is_worth_keeping()).map(|e| Entry { gone: Gone::New, ..e });
+    let changed = known && entry.is_none();
+    Outcome { entry, read: false, changed, changes: None, bytes: 0, finished: true, error: None }
+}
+
+/// How long a file has to lie untouched before nobody can be writing it.
+const SETTLED: Duration = Duration::from_secs(60);
+
+/// Keeps what is known of a file that is half written, perhaps, until it can be read
+/// again. Its old stamp makes the next look try that, unless the file lies like this
+/// for a while: then only a change is worth another try.
+fn still(mut old: Entry, f: &Found) -> Entry {
+    let now = UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos() as i64);
+    if now.saturating_sub(f.stamp.modified_ns) > SETTLED.as_nanos() as i64 {
+        old.stamp = f.stamp;
+        old.reader = f.tool.reader();
+    }
+    old
+}
+
+fn read_whole(f: &Found, old: Option<Entry>) -> Got {
+    // They are a few megabytes at most, and all of one is held in memory.
+    let text =
+        if f.stamp.size > 256 << 20 { Err(io::Error::other("too large to be a log")) } else { fs::read(&f.path) };
+    let text = match text {
+        Ok(text) => text,
+        Err(e) => {
+            return Got { entry: old, bytes: 0, finished: true, error: Some(e) };
         }
     };
-    match result {
-        Ok((entry, bytes, finished)) => {
-            Outcome { entry: Some(entry), read: true, changed: true, changes: None, bytes, finished, error: None }
+    let mut e = blank(f);
+    let is_whole = sources::whole(f.tool, &f.path, &text, &mut e.data);
+    let entry = match old {
+        Some(old) if !is_whole => still(old, f),
+        _ => e,
+    };
+    Got { entry: Some(entry), bytes: text.len() as u64, finished: true, error: None }
+}
+
+fn read_database(f: &Found, old: Option<Entry>, file: &OneFile, deadline: Instant) -> Got {
+    let (known, fallback) = if old.as_ref().is_some_and(Entry::is_stale) { (None, old) } else { (old, None) };
+    let mut e = known.unwrap_or_else(|| blank(f));
+    match sources::database(f.tool, &f.path, &mut e.state, &mut e.data, file, deadline) {
+        Ok(finished) => {
+            e.stamp = if finished { f.stamp } else { Stamp::default() };
+            let bytes = if finished { f.stamp.size } else { 0 };
+            Got { entry: Some(e), bytes, finished, error: None }
         }
-        // Gone between listing and reading: nothing to report.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Outcome { entry: None, read: false, changed: true, changes: None, bytes: 0, finished: true, error: None }
-        }
-        Err(e) => {
-            let error = Some(e.to_string());
-            Outcome { entry: None, read: true, changed: true, changes: None, bytes: 0, finished: true, error }
-        }
+        // Busy or damaged. Keep what is known and look again next time.
+        Err(error) => Got {
+            entry: Some(fallback.unwrap_or(e)),
+            bytes: f.stamp.size,
+            finished: true,
+            error: Some(io::Error::other(error.to_string())),
+        },
     }
 }
 
@@ -812,43 +877,72 @@ fn blank(f: &Found) -> Entry {
 }
 
 /// Reads at most about one slice, going on from where `old` ended.
-fn read_lines(f: &Found, old: Option<Entry>, progress: &OneFile) -> io::Result<(Entry, u64, bool)> {
-    let grown = old.filter(|e| {
-        f.stamp.size > e.stamp.size
-            && File::open(&f.path)
-                .and_then(|mut file| read::mark(&mut file, e.offset))
-                .is_ok_and(|m| m == e.mark)
+fn read_lines(f: &Found, old: Option<Entry>, progress: &OneFile) -> Got {
+    let grew = old.as_ref().is_some_and(|e| {
+        !e.is_stale()
+            && f.stamp.size > e.stamp.size
+            && File::open(&f.path).and_then(|mut file| read::mark(&mut file, e.offset)).is_ok_and(|m| m == e.mark)
     });
-    let mut e = grown.unwrap_or_else(|| blank(f));
+    let (known, fallback) = if grew { (old, None) } else { (None, old) };
+    let mut e = known.unwrap_or_else(|| blank(f));
     let left = f.stamp.size.saturating_sub(e.offset);
     let mut limit = SLICE;
     loop {
         // What was added after the listing is welcome too.
         let to_end = limit >= left;
-        let file = read::open_at(&f.path, e.offset)?.take(if to_end { u64::MAX } else { limit });
-        let used = read::lines(progress.count(file), f.tool.filter(), to_end, |line| {
-            sources::line(f.tool, &mut e.state, &f.path, line, &mut e.data);
-        })?;
-        if used == 0 && !to_end {
+        let (used, result) = match read::open_at(&f.path, e.offset) {
+            Ok(file) => {
+                let file = file.take(if to_end { u64::MAX } else { limit });
+                read::lines(progress.count(file), f.tool.filter(), to_end, |line| {
+                    sources::line(f.tool, &mut e.state, &f.path, line, &mut e.data);
+                })
+            }
+            Err(error) => (0, Err(error)),
+        };
+        if used == 0 && !to_end && result.is_ok() {
             limit *= 4; // A single line longer than that.
             continue;
         }
         e.offset += used;
-        e.mark = read::mark(&mut File::open(&f.path)?, e.offset)?;
+        let mark = File::open(&f.path).and_then(|mut file| read::mark(&mut file, e.offset));
+        // Without the right mark the next look starts at the beginning, so that no
+        // line counts twice.
+        e.mark = mark.as_ref().map_or(0, |&m| m);
+        let error = result.err().or(mark.err());
         // Until the end is reached, any size beyond the offset is news.
-        e.stamp = if to_end { f.stamp } else { Stamp { size: e.offset, ..Stamp::default() } };
-        return Ok((e, used, to_end));
+        let is_done = to_end && error.is_none();
+        e.stamp = if is_done { f.stamp } else { Stamp { size: e.offset, ..Stamp::default() } };
+        let entry = match error {
+            Some(_) if fallback.is_some() => fallback,
+            Some(_) if e.offset == 0 => None,
+            _ => Some(e),
+        };
+        return Got { entry, bytes: used, finished: to_end || error.is_some(), error };
     }
 }
 
-fn read_zstd(f: &Found, progress: &OneFile) -> io::Result<(Entry, u64, bool)> {
+fn read_zstd(f: &Found, old: Option<Entry>, progress: &OneFile) -> Got {
     let mut e = blank(f);
-    let file = io::BufReader::new(progress.count(File::open(&f.path)?));
-    let text = read::Unzstd::new(file);
-    let used = read::lines(text, f.tool.filter(), true, |line| {
+    let file = match File::open(&f.path) {
+        Ok(file) => io::BufReader::new(progress.count(file)),
+        Err(error) => {
+            return Got { entry: old, bytes: 0, finished: true, error: Some(error) };
+        }
+    };
+    let mut text = read::Unzstd::new(file);
+    let (bytes, result) = read::lines(&mut text, f.tool.filter(), true, |line| {
         sources::line(f.tool, &mut e.state, &f.path, line, &mut e.data);
-    })?;
-    Ok((e, used, true))
+    });
+    // The end is missing or cannot be read: what is known may be the longer part.
+    let is_part = text.cut || result.is_err();
+    let entry = match old {
+        Some(old) if is_part && old.data.events.len() > e.data.events.len() => {
+            Some(if result.is_err() { old } else { still(old, f) })
+        }
+        None if result.is_err() && e.data.events.is_empty() => None,
+        _ => Some(e),
+    };
+    Got { entry, bytes, finished: true, error: result.err() }
 }
 
 /// Tells for sure that an id is new, and wrongly that it is known now and then.

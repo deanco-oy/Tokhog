@@ -12,15 +12,15 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
 use super::Env;
 use super::sqlite::{has_column, open, whole as count_at};
+use crate::event::{Event, FileData, Tokens, hash, hash_numbers};
 use crate::events::Next;
 use crate::monitor::OneFile;
-use crate::event::{Event, FileData, Tokens, hash, hash_numbers};
-use crate::num::{count, number};
+use crate::num::{count, maybe_count, number};
 
 pub(super) fn roots(env: &Env) -> Vec<PathBuf> {
     let base = env
@@ -64,6 +64,12 @@ const PART_ROWS: i64 = 1000;
 
 /// OpenCode runs Claude Code under this name, and Claude Code keeps its own log.
 const RUNS_CLAUDE_CODE: &str = "claude-agent";
+
+/// What to read the parts of a message from. SQLite ends the whole query at a message
+/// that is damaged. The second way gives `NULL` for such a one, but takes nearly three
+/// times as long, so it is only for rows where the first failed. 10 allows all that
+/// `->>` can read.
+const DATA: [&str; 2] = ["data", "(CASE WHEN json_valid(data, 10) THEN data END)"];
 
 struct Found {
     row: String,
@@ -134,28 +140,36 @@ fn tables(
         } else {
             ""
         };
-        let sql = format!(
-            "SELECT m.id, m.session_id, m.time_created, m.time_updated,
-                    data->>'$.model.id', data->>'$.model.providerID',
-                    data->>'$.tokens.input', data->>'$.tokens.output', data->>'$.tokens.reasoning',
-                    data->>'$.tokens.cache.read', data->>'$.tokens.cache.write', data->>'$.cost'
+        let sql = DATA.map(|data| {
+            format!(
+                "SELECT m.id, m.session_id, m.time_created, m.time_updated,
+                    {data}->>'$.model.id', {data}->>'$.model.providerID',
+                    {data}->>'$.tokens.input', {data}->>'$.tokens.output', {data}->>'$.tokens.reasoning',
+                    {data}->>'$.tokens.cache.read', {data}->>'$.tokens.cache.write', {data}->>'$.cost',
+                    {data} IS NULL, m.rowid > ?3
              FROM session_message m
              WHERE m.rowid BETWEEN ?1 AND ?2 AND (m.rowid > ?3 OR m.time_updated >= ?4)
                AND m.type IN ('assistant', 'compaction') {own_rows}"
-        );
+            )
+        });
         if !table(path, db, "session_message", &sql, &mut s.v2, out, file, deadline)? {
             return Ok(false);
         }
     }
     if has_column(db, "message", "time_updated")? {
-        let sql = "SELECT id, session_id, time_created, time_updated,
-                    data->>'$.modelID', data->>'$.providerID',
-                    data->>'$.tokens.input', data->>'$.tokens.output', data->>'$.tokens.reasoning',
-                    data->>'$.tokens.cache.read', data->>'$.tokens.cache.write', data->>'$.cost'
+        let sql = DATA.map(|data| {
+            format!(
+                "SELECT id, session_id, time_created, time_updated,
+                    {data}->>'$.modelID', {data}->>'$.providerID',
+                    {data}->>'$.tokens.input', {data}->>'$.tokens.output', {data}->>'$.tokens.reasoning',
+                    {data}->>'$.tokens.cache.read', {data}->>'$.tokens.cache.write', {data}->>'$.cost',
+                    {data} IS NULL, rowid > ?3
              FROM message
              WHERE rowid BETWEEN ?1 AND ?2 AND (rowid > ?3 OR time_updated >= ?4)
-               AND data->>'$.role' = 'assistant'";
-        return table(path, db, "message", sql, &mut s.v1, out, file, deadline);
+               AND ifnull({data}->>'$.role' = 'assistant', {data} IS NULL)"
+            )
+        });
+        return table(path, db, "message", &sql, &mut s.v1, out, file, deadline);
     }
     Ok(true)
 }
@@ -204,7 +218,7 @@ fn table(
     path: &Path,
     db: &Connection,
     name: &str,
-    sql: &str,
+    sql: &[String; 2],
     seen: &mut Seen,
     out: &mut FileData,
     file: &OneFile,
@@ -302,11 +316,21 @@ fn merge(parts: Vec<FileData>, out: &mut FileData) {
 }
 
 /// Reads some rows; also returns the time of the newest change among them.
-fn rows(db: &Connection, sql: &str, limits: [i64; 4]) -> rusqlite::Result<(FileData, i64)> {
+fn rows(db: &Connection, [fast, careful]: &[String; 2], limits: [i64; 4]) -> rusqlite::Result<(FileData, i64)> {
+    match rows_with(db, fast, limits) {
+        // The code for "malformed JSON". A locked or damaged file has others.
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.extended_code == rusqlite::ffi::SQLITE_ERROR => {
+            rows_with(db, careful, limits)
+        }
+        result => result,
+    }
+}
+
+fn rows_with(db: &Connection, sql: &str, limits: [i64; 4]) -> rusqlite::Result<(FileData, i64)> {
     let mut out = FileData::default();
     let mut newest = 0;
     let mut query = db.prepare_cached(sql)?;
-    let found = query.query_map(limits, |r| {
+    let one = |r: &Row| -> rusqlite::Result<Found> {
         Ok(Found {
             row: r.get(0)?,
             session: r.get(1)?,
@@ -322,22 +346,20 @@ fn rows(db: &Connection, sql: &str, limits: [i64; 4]) -> rusqlite::Result<(FileD
             },
             cost: r.get(11)?,
         })
-    })?;
-    for f in found {
-        match f {
-            Ok(f) => {
+    };
+    let mut found = query.query(limits)?;
+    while let Some(r) = found.next()? {
+        let is_damaged: bool = r.get(12)?;
+        match one(r) {
+            Ok(f) if !is_damaged => {
                 newest = newest.max(f.changed);
                 if let Some(event) = event(f, &mut out) {
                     out.events.push(event);
                 }
             }
-            // Something in this one row is not what it should be.
-            Err(
-                rusqlite::Error::InvalidColumnType(..)
-                | rusqlite::Error::FromSqlConversionFailure(..)
-                | rusqlite::Error::IntegralValueOutOfRange(..),
-            ) => out.bad_lines += 1,
-            Err(e) => return Err(e),
+            // Something in this one row is not what it should be. The newest rows are
+            // read again and again, so it is told only while it is new.
+            _ => out.bad_lines += u32::from(r.get::<_, bool>(13)?),
         }
     }
     Ok((out, newest))
@@ -402,7 +424,8 @@ struct Old {
 
 #[derive(Deserialize)]
 struct OldTime {
-    created: i64,
+    #[serde(deserialize_with = "maybe_count")]
+    created: Option<u64>,
 }
 
 pub(super) fn whole(text: &[u8], out: &mut FileData) -> Option<()> {
@@ -417,7 +440,7 @@ pub(super) fn whole(text: &[u8], out: &mut FileData) -> Option<()> {
     let found = Found {
         row: m.id,
         session: m.session_id,
-        created: m.time.created,
+        created: m.time.created? as i64,
         changed: 0,
         model: m.model_id,
         provider: m.provider_id,

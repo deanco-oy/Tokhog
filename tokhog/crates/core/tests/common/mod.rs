@@ -32,7 +32,7 @@ impl Home {
     }
 
     pub fn env(&self) -> Env {
-        Env { home: self.dir.path().to_owned(), vars: Default::default() }
+        Env { home: self.dir.path().to_owned(), vars: Default::default(), folders: vec![] }
     }
 
     pub fn scanner(&self, tools: &[Tool], cache: bool) -> Scanner {

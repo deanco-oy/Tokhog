@@ -144,7 +144,7 @@ pub fn table(by: GroupBy, report: &Report, style: &Style) -> String {
     let columns = widths.len();
     let rule = "-".repeat(numbers_end);
     // Cut off names of models, but never numbers.
-    let width = width.filter(|&w| w >= numbers_end);
+    let width = width.map(|w| w.max(numbers_end));
     let line = |out: &mut String, row: &[String]| {
         let mut text = String::new();
         for (c, cell) in row.iter().enumerate() {

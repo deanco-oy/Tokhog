@@ -77,8 +77,9 @@ fn main() -> Result<(), String> {
         log,
         sample: args.iter().any(|a| a == "--sample"),
     };
-    let env = Env::current();
+    let mut env = Env::current();
     env.move_old_data();
+    env.load_folders();
     let Some(only) = only::start(&env.data_dir().join("window")) else {
         return Ok(());
     };
@@ -131,6 +132,7 @@ fn level(on_top: bool) -> egui::WindowLevel {
 
 const OWNERS: &str = "Tool names belong to their owners. Tokhog is an independent project, \
     not affiliated with or endorsed by them.";
+const NO_SAMPLE: &str = "There are no made-up numbers for this page.";
 const WHOLE: [f32; 2] = [340.0, 660.0];
 
 /// When the program started, and the options it was given.
@@ -164,6 +166,10 @@ struct App {
     /// The picture of the week, inside that page.
     week: bool,
     model_search: String,
+    /// The tools with a folder to look in, and the tool to add one for. Only while
+    /// Settings are open.
+    found: Option<Vec<Tool>>,
+    folder_for: Tool,
     pen: pen::State,
     /// The project whose tokens the badge tells, or all of them.
     badge_of: Option<Project>,
@@ -206,16 +212,25 @@ impl App {
         ctx.set_fonts(settings.skin.fonts());
         ctx.set_theme(settings.theme);
         let wake = ctx.clone();
-        let worker = Worker::start(
-            env.clone(),
-            env.data_dir().join("window"),
-            settings.chosen(),
-            settings.command_code,
-            settings.refresh.map(Duration::from_secs),
-            move || wake.request_repaint(),
-        );
+        // Pictures made with it must not show, or keep, anything of the person's.
+        let worker = if start.sample {
+            Worker::idle()
+        } else {
+            Worker::start(
+                env.clone(),
+                env.data_dir().join("window"),
+                settings.chosen(),
+                settings.command_code,
+                settings.refresh.map(Duration::from_secs),
+                move || wake.request_repaint(),
+            )
+        };
         let wake = ctx.clone();
-        let ask = settings.ask.clone();
+        let ask = if start.sample {
+            vec![]
+        } else {
+            settings.ask.clone()
+        };
         let asker = Asker::start(env.clone(), ask, worker.teller(), move || {
             wake.request_repaint();
         });
@@ -252,6 +267,8 @@ impl App {
             page: None,
             week: false,
             model_search: String::new(),
+            found: None,
+            folder_for: Tool::Claude,
             pen: pen::State::default(),
             badge_of: None,
             resets: Resets::default(),
@@ -654,6 +671,10 @@ impl App {
                 )
                 .changed();
         }
+        if self.settings.budgets != [None; 2] {
+            let words = "Use of models without a known price does not count here.";
+            ui.label(RichText::new(words).small().weak());
+        }
         if changed {
             self.save_settings();
         }
@@ -710,7 +731,12 @@ impl App {
 
     fn more(&mut self, ui: &mut egui::Ui, c: &Palette) {
         dress(ui, c);
-        let Some(news) = &self.news else { return };
+        let Some(news) = &self.news else {
+            if self.start.sample {
+                ui.label(NO_SAMPLE);
+            }
+            return;
+        };
         if self.week {
             if ui.button("Back").clicked() {
                 self.week = false;
@@ -808,6 +834,10 @@ impl App {
             return self.wrapped(ui);
         }
         let Some(large) = &self.large else { return };
+        if self.start.sample {
+            ui.label(NO_SAMPLE);
+            return;
+        }
         let story = self.news.as_ref().and_then(|n| n.story.clone());
         let done = scroll(ui, "hog", |ui| {
             pen::page(
@@ -1019,6 +1049,49 @@ impl App {
             });
     }
 
+    /// Folders beside the usual ones, for logs kept elsewhere and other profiles.
+    fn folders(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("More folders").heading());
+        let how = "For logs that a tool keeps in another place, or a second profile. \
+                   Choose the folder of the tool, such as .codex-work.";
+        ui.label(RichText::new(how).small().weak());
+        let mut result = None;
+        for (tool, folder) in &self.env.folders.clone() {
+            ui.horizontal(|ui| {
+                if ui.button("Remove").clicked() {
+                    result = Some(self.env.remove_folder(*tool, folder));
+                }
+                let folder = view::folder(folder, &self.env);
+                ui.label(format!("{}: {folder}", tool.title()));
+            });
+        }
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("folder for")
+                .selected_text(self.folder_for.title())
+                .show_ui(ui, |ui| {
+                    // Cursor's numbers come from a file or a key.
+                    for tool in Tool::ALL.into_iter().filter(|t| *t != Tool::Cursor) {
+                        ui.selectable_value(&mut self.folder_for, tool, tool.title());
+                    }
+                });
+            if ui.button("Add folder").clicked()
+                && let Some(folder) = picture::folder()
+            {
+                result = Some(self.env.add_folder(self.folder_for, &folder));
+            }
+        });
+        match result {
+            Some(Ok(())) => {
+                self.note.clear();
+                self.found = None;
+                self.worker.set_folders(self.env.folders.clone());
+            }
+            Some(Err(e)) => self.note = format!("Not changed: {e}."),
+            None => {}
+        }
+        ui.add_space(10.0);
+    }
+
     fn settings(&mut self, ui: &mut egui::Ui, c: &Palette) {
         dress(ui, c);
         if !self.note.is_empty() {
@@ -1057,12 +1130,23 @@ impl App {
                     .desired_width(f32::INFINITY),
             );
             let find = self.search.trim().to_lowercase();
+            let env = &self.env;
+            let found = self.found.get_or_insert_with(|| {
+                let has_folder = |t: &Tool| t.roots(env).iter().any(|r| r.is_dir());
+                Tool::ALL.into_iter().filter(has_folder).collect()
+            });
             for (tool, on) in &mut self.settings.tools {
                 if tool.title().to_lowercase().contains(&find) {
                     chosen |= ui.checkbox(on, tool.title()).changed();
+                    let news = self.news.as_ref().filter(|_| *on);
+                    if let Some(news) = news {
+                        let words = view::found(*tool, env, found.contains(tool), news);
+                        ui.label(RichText::new(words).small().weak());
+                    }
                 }
             }
             ui.add_space(10.0);
+            self.folders(ui);
             ui.label(RichText::new("Cursor").heading());
             let how = "Export the usage file (CSV) from Cursor's dashboard, then drop it on \
                        this window.";
@@ -1115,7 +1199,8 @@ impl shell::App for App {
         if self.updates.follow() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
-        if self.settings.updates == Some(true) && update::possible() && self.updates.is_due() {
+        let looks = self.settings.updates == Some(true) && !self.start.sample;
+        if looks && update::possible() && self.updates.is_due() {
             self.updates.look();
             ctx.request_repaint_after(update::EVERY);
         }
@@ -1127,6 +1212,9 @@ impl shell::App for App {
             self.note.clear();
         }
         self.week &= self.nav.page == Page::More;
+        if self.nav.page != Page::Settings {
+            self.found = None;
+        }
         self.follow_hog_page(ctx);
         if std::mem::take(&mut self.nav.private) {
             self.settings.private = !self.settings.private;

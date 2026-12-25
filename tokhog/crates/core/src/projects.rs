@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// Folders where tools put copies of a project for one task. The name of the
@@ -66,7 +67,9 @@ impl Projects {
 /// In a second working copy, `.git` is a file that points into the first:
 /// `gitdir: /project/.git/worktrees/name`.
 fn main_copy(git: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(git).ok()?;
+    // Normally one line, but the path comes from a log.
+    let mut text = String::new();
+    fs::File::open(git).ok()?.take(4096).read_to_string(&mut text).ok()?;
     let inside = Path::new(text.trim().strip_prefix("gitdir:")?.trim());
     let at = inside.ancestors().find(|p| p.file_name().is_some_and(|n| n == ".git"))?;
     let is_copy = inside.strip_prefix(at).ok()?.components().next() == Some(Component::Normal("worktrees".as_ref()));

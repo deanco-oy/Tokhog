@@ -184,25 +184,42 @@ pub(crate) fn load(path: &Path) -> io::Result<Kept> {
     })
 }
 
+/// Moves a file that cannot be read out of the way. It is no use here, but may be to
+/// someone who can. Never replaces one put aside before.
+fn put_aside(path: &Path) -> io::Result<()> {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy();
+    let free = (1..).map(|n| if n == 1 { format!("{name}.damaged") } else { format!("{name}-{n}.damaged") });
+    let free = free.map(|name| path.with_file_name(name)).find(|p| !p.exists());
+    fs::rename(path, free.expect("some name is free"))
+}
+
 /// Adds `new` and leaves out `back`. The rest of the file stays: another copy of
-/// this program can have written to it.
-pub(crate) fn update(path: &Path, new: &[(&String, &Entry)], back: &HashSet<String>) -> io::Result<()> {
+/// this program can have written to it. Returns which of `new` it was told to forget;
+/// those stay forgotten.
+pub(crate) fn update(path: &Path, new: &[(&String, &Entry)], back: &HashSet<String>) -> io::Result<HashSet<String>> {
     let old = match logs(path) {
         Ok(logs) => logs,
-        // What cannot be read is no use here, but may be to someone who can.
         Err(_) => {
-            fs::rename(path, path.with_extension("damaged"))?;
+            put_aside(path)?;
             vec![]
         }
     };
-    let tokens = |l: &Log| l.requests.iter().map(|r| r.tokens[0] + r.tokens[1] + r.tokens[3] + r.tokens[4]).sum::<u64>();
-    let mut better: HashSet<&str> = HashSet::new();
+    let tokens =
+        |l: &Log| l.requests.iter().map(|r| r.tokens[0] + r.tokens[1] + r.tokens[3] + r.tokens[4]).sum::<u64>();
+    let forgotten: HashSet<String> = (old.iter())
+        .filter(|l| l.requests.is_empty() && !back.contains(&l.name) && new.iter().any(|n| *n.0 == l.name))
+        .map(|l| l.name.clone())
+        .collect();
+    let mut better: HashSet<&str> = forgotten.iter().map(String::as_str).collect();
     let old: Vec<&Log> = (old.iter())
         .filter(|l| !back.contains(&l.name))
-        .filter(|l| match new.iter().find(|n| *n.0 == l.name) {
-            Some((_, e)) if tokens(l) <= e.data.events.iter().map(|e| e.tokens.total()).sum() => false,
-            Some((name, _)) => better.insert(name),
-            None => true,
+        .filter(|l| {
+            l.requests.is_empty()
+                || match new.iter().find(|n| *n.0 == l.name) {
+                    Some((_, e)) if tokens(l) <= e.data.events.iter().map(|e| e.tokens.total()).sum() => false,
+                    Some((name, _)) => better.insert(name),
+                    None => true,
+                }
         })
         .collect();
     save_with(path, VERSION, |mut file| {
@@ -213,12 +230,16 @@ pub(crate) fn update(path: &Path, new: &[(&String, &Entry)], back: &HashSet<Stri
             file = postcard::to_io(&log(name, e), file).map_err(io::Error::other)?;
         }
         Ok(file)
-    })
+    })?;
+    Ok(forgotten)
 }
 
 /// Leaves only the names, of what is in the file and of `names`.
 pub(crate) fn forget(path: &Path, names: &mut HashSet<String>) -> io::Result<()> {
-    names.extend(logs(path).unwrap_or_default().into_iter().map(|l| l.name));
+    match logs(path) {
+        Ok(logs) => names.extend(logs.into_iter().map(|l| l.name)),
+        Err(_) => put_aside(path)?,
+    }
     if names.is_empty() {
         return Ok(());
     }

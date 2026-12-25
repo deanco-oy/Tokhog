@@ -104,17 +104,18 @@ pub(super) fn database(path: &Path, out: &mut FileData) -> rusqlite::Result<()> 
     };
     let mut query = db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx")?;
     let mut rows = query.query([])?;
-    *out = FileData::default();
+    let mut all = FileData::default();
     let session = path.file_stem().and_then(|n| n.to_str()).unwrap_or("unknown");
     let mut model = "unknown".to_owned();
     let mut ts = began;
     while let Some(r) = rows.next()? {
-        let idx: i64 = r.get(0)?;
-        let data: Vec<u8> = r.get(1)?;
-        if answer(session, idx, &data, &mut model, &mut ts, out).is_none() {
-            out.bad_lines += 1;
+        // An odd value spoils only its own answer.
+        let row: Option<(i64, Vec<u8>)> = r.get(0).and_then(|idx| Ok((idx, r.get(1)?))).ok();
+        if row.and_then(|(idx, data)| answer(session, idx, &data, &mut model, &mut ts, &mut all)).is_none() {
+            all.bad_lines += 1;
         }
     }
+    *out = all;
     Ok(())
 }
 

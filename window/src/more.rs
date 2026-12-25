@@ -9,7 +9,7 @@ use crate::badge::Badge;
 use crate::hogs::{Hogs, Living, Mood};
 use crate::look::{Palette, band, bar, bold, clicked, fit, left, right, text};
 use crate::settings::Settings;
-use crate::view::{HIDDEN, Nav, is_private, money, most_used, short, tokens};
+use crate::view::{HIDDEN, Nav, is_private, money, most_used, short, tokens, unpriced};
 use crate::worker::{Extras, News, Week};
 
 pub const MINI: [f32; 2] = [310.0, 74.0];
@@ -183,7 +183,15 @@ fn worth(ui: &mut Ui, c: &Palette, news: &News, settings: &mut Settings, done: &
         }
         ui.label("a month");
     });
-    let used = news.snapshot.month.total.cost_usd.unwrap_or(0.0);
+    let month = &news.snapshot.month.total;
+    let Some(used) = month.cost_usd else {
+        let much = short(tokens(month));
+        return words(
+            ui,
+            c,
+            &format!("The {much} tokens you used this month have no known price."),
+        );
+    };
     let used_words = money(used, settings.decimals.min(2));
     words(
         ui,
@@ -196,6 +204,9 @@ fn worth(ui: &mut Ui, c: &Palette, news: &News, settings: &mut Settings, done: &
             None => format!("This month so far you used {used_words} at API prices."),
         },
     );
+    if let Some(note) = unpriced(month.unpriced_tokens) {
+        words(ui, c, &format!("{note} and are left out."));
+    }
 }
 
 fn what_if(
@@ -301,6 +312,19 @@ fn badge(
 /// The size of the picture of the week.
 pub const WEEK: Vec2 = Vec2::new(312.0, 344.0);
 
+/// The large words, the small ones below, and what the sum leaves out.
+pub fn week_words(week: &Week) -> (String, String, Option<String>) {
+    let much = format!("{} tokens", short(week.tokens));
+    if week.tokens > 0 && week.unpriced_tokens >= week.tokens {
+        return (much, "have no known price".into(), None);
+    }
+    (
+        money(week.cost, 2),
+        format!("{much}, at API prices"),
+        unpriced(week.unpriced_tokens),
+    )
+}
+
 /// The picture of the week, as wide as there is room.
 pub fn week(ui: &mut Ui, c: &Palette, week: &Week, living: &Living) {
     let rect = band(ui, WEEK.y);
@@ -314,10 +338,15 @@ pub fn week(ui: &mut Ui, c: &Palette, week: &Week, living: &Living) {
     let corner = pos2(inside.right() - 20.0, inside.top() + 18.0);
     living.head(p, corner, 42.0, Mood::Awake, 1.0);
     y += 42.0;
-    left(p, pos2(x, y), &money(week.cost, 2), bold(38.0), c.ink);
+    let (large, small, note) = week_words(week);
+    fit(p, pos2(x, y), inside.width(), &large, bold(38.0), c.ink);
     y += 32.0;
-    let sum = format!("{} tokens, at API prices", short(week.tokens));
-    left(p, pos2(x, y), &sum, text(14.0), c.soft);
+    left(p, pos2(x, y), &small, text(14.0), c.soft);
+    if let Some(note) = note {
+        y += 16.0;
+        left(p, pos2(x, y), &note, text(12.0), c.soft);
+        y -= 6.0;
+    }
 
     let most = week.days.iter().map(|d| d.1).fold(0.0, f64::max);
     let (top, bottom) = (y + 20.0, y + 100.0);

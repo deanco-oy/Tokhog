@@ -114,7 +114,10 @@ fn add(session: &str, m: Message, out: &mut FileData) -> Option<()> {
         Some(ts) => ts as i64,
         None => time_ms(m.timestamp.as_deref()?)?,
     };
-    let (tokens, cost) = if m.say.as_deref() == Some("api_req_started") {
+    // Cline adds up these three for its own total. The last two are sums: what the
+    // subagents used, and the requests of messages that are no longer in the file.
+    let is_sum = matches!(m.say.as_deref(), Some("deleted_api_reqs" | "subagent_usage"));
+    let (tokens, cost) = if is_sum || m.say.as_deref() == Some("api_req_started") {
         let r: Request = serde_json::from_str(m.text.as_deref()?).ok()?;
         let tokens = Tokens {
             input: r.tokens_in,
@@ -148,6 +151,7 @@ fn add(session: &str, m: Message, out: &mut FileData) -> Option<()> {
         session: out.intern(session),
         tokens,
         requests: 1,
+        many: is_sum,
         recorded_cost: cost,
         ..Event::default()
     };

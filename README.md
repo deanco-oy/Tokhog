@@ -36,7 +36,7 @@ It reads the logs those tools already keep on your computer. You need no account
 
 **macOS (early version)**
 
-GitHub builds Tokhog for Macs and tests it on an Intel Mac, but nobody has used it on a real Mac yet. The version for Apple chips has never been started. If you try one, please [tell us how it went](../../issues/new/choose).
+GitHub builds Tokhog for Macs and tests it on an Intel Mac. One person has built it on a Mac with an Apple chip and says it opens and runs, but we have no Mac to try it on. If you use one, please [tell us how it went](../../issues/new/choose).
 
 1. From the [latest release](../../releases/latest), download `tokhog-window-macos-arm64.zip` for a Mac with an Apple chip (M1 or later), or `tokhog-window-macos-x64.zip` for one with an Intel processor.
 2. Unzip it and move Tokhog to your Applications folder.
@@ -52,12 +52,14 @@ Tokhog has been run on real logs from Claude Code, Codex, OpenCode and Antigravi
 
 | Tool | What is counted |
 | --- | --- |
-| Claude Code, Codex, OpenCode, Gemini CLI, OpenClaw, Kimi (CLI, Code and Work), Command Code, MiMo Code, Muse Code, ZCode, DeepSeek Harness, MiniMax Code, Qwen Code, Cline | Everything in their logs |
+| Claude Code, Codex, OpenCode, Gemini CLI, OpenClaw, Kimi (CLI, Code and Work), Command Code, MiMo Code, Muse Code, ZCode, DeepSeek Harness, MiniMax Code, Qwen Code, Cline, Pi | Everything in their logs |
 | GitHub Copilot, Grok Build | Only their command line tools |
 | Hermes Agent, Mistral Vibe | One total per session, on the day it started |
 | Antigravity | Only its newer `.db` files, because the older ones are encrypted |
 | LM Studio | Only requests to its local server, not chats in the app |
 | Cursor | Only what you import or fetch, see below |
+
+**Logs in another place?** Under More folders in Settings you can add folders, for example of a second profile. Settings also tells for each tool whether its logs were found.
 
 **Cursor** keeps its numbers online. You can export the usage file (CSV) from its dashboard and import it in Settings. Teams can store an Admin API key with `tokhog cursor connect` instead.
 

@@ -92,17 +92,29 @@ pub fn import(file: &Path, folder: &Path) -> Result<PathBuf, Error> {
     unreachable!("some name is free")
 }
 
+/// Says that the team's file holds what everyone used. Versions before 0.10 also put
+/// what was asked for one member in there, so without this it may hold less.
+const EVERYONE: &str = "team.everyone";
+
 /// Gets team usage since the last sync; returns how many events came.
 /// `email` limits it to one member. Names and addresses are not kept.
+///
+/// A member has a file of their own, named by a hash. The counter leaves out requests
+/// that are in both.
 pub fn sync(api: &str, key: &str, email: Option<&str>, folder: &Path) -> Result<usize, Error> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-    let file = folder.join("team.jsonl");
+    let file = folder.join(match email {
+        Some(email) => format!("member-{:016x}.jsonl", hash(&email.trim().to_lowercase())),
+        None => "team.jsonl".to_owned(),
+    });
+    let everyone = folder.join(EVERYONE);
     let old = match fs::read_to_string(&file) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
-    let newest = old.lines().filter_map(time_of).max();
+    let is_whole = email.is_some() || everyone.exists();
+    let newest = old.lines().filter_map(time_of).max().filter(|_| is_whole);
     let since = newest.map_or(now - FIRST_DAYS * DAY_MS, |t| t - AGAIN_DAYS * DAY_MS);
 
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -160,7 +172,15 @@ pub fn sync(api: &str, key: &str, email: Option<&str>, folder: &Path) -> Result<
     let temp = file.with_extension("tmp");
     fs::write(&temp, text)?;
     fs::rename(&temp, &file)?;
+    if email.is_none() {
+        fs::write(&everyone, "")?;
+    }
     Ok(count)
+}
+
+/// FNV-1a. The names of files must stay the same, so nothing that may change.
+fn hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 /// Windows and macOS check certificates themselves.
@@ -321,7 +341,7 @@ mod tests {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut got = vec![];
                 let mut part = [0; 4096];
-                while !String::from_utf8_lossy(&got).contains("\"startDate\":") {
+                while !got.contains(&b'}') {
                     let n = s.read(&mut part).unwrap();
                     got.extend(&part[..n]);
                 }
@@ -365,6 +385,51 @@ mod tests {
         assert_eq!(text.lines().count(), 2);
         assert!(text.contains("\"outputTokens\":9") && text.contains("\"outputTokens\":70"));
         assert!(!text.contains("person@example.com"));
+    }
+
+    #[test]
+    fn one_member_and_the_whole_team_do_not_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        let sync_with = |email: Option<&str>, events: Vec<Value>| -> i64 {
+            let body = json!({ "usageEvents": events, "pagination": { "hasNextPage": false } }).to_string();
+            let (api, run) = server(vec![(200, body)]);
+            sync(&api, "key", email, dir.path()).unwrap();
+            let asked = run.join().unwrap().remove(0);
+            let from = asked.split("\"startDate\":").nth(1).unwrap();
+            let from: String = from.trim().chars().take_while(char::is_ascii_digit).collect();
+            (now - from.parse::<i64>().unwrap()) / DAY_MS
+        };
+        let (mine, other) = (event(now - 1000, 7), event(now - 2000, 8));
+        // As versions before 0.10 left it after asking for one member.
+        fs::write(dir.path().join("team.jsonl"), keep(&mine).unwrap().1 + "\n").unwrap();
+        let me = Some("Person@example.com");
+        assert!(sync_with(me, vec![mine.clone()]) >= 89);
+        // The first time for everyone goes back all the way.
+        assert!(sync_with(None, vec![mine.clone(), other.clone()]) >= 89);
+        assert!(sync_with(None, vec![mine.clone(), other]) <= 4);
+        // One member's leaves the others alone.
+        assert!(sync_with(Some("person@example.com "), vec![mine]) <= 4);
+        let team = fs::read_to_string(dir.path().join("team.jsonl")).unwrap();
+        assert_eq!(team.lines().count(), 2);
+        let names: Vec<String> =
+            fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(!names.concat().contains("erson"));
+
+        // Counted together, nothing counts twice.
+        let home = tempfile::tempdir().unwrap();
+        let env = tokhog_core::Env {
+            home: home.path().to_owned(),
+            vars: Default::default(),
+            folders: vec![(tokhog_core::Tool::Cursor, dir.path().to_owned())],
+        };
+        let tools = vec![tokhog_core::Tool::Cursor];
+        let mut live = tokhog_core::Live::open_in(env, home.path().join("data"), tools);
+        live.refresh();
+        assert_eq!(live.snapshot().all.total.output, 15);
+        forget_usage(dir.path()).unwrap();
+        assert!(!dir.path().exists());
     }
 
     #[test]

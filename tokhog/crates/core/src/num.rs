@@ -17,6 +17,14 @@ pub(crate) fn count<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     Ok(number(d)?.map_or(0, |v| (v.max(0.0) as u64).min(MOST)))
 }
 
+/// Like [`count`], but tells a missing or senseless value from 0.
+pub(crate) fn maybe_count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    if !d.is_human_readable() {
+        return Option::deserialize(d);
+    }
+    Ok(number(d)?.filter(|&v| v >= 0.0).map(|v| (v as u64).min(MOST)))
+}
+
 pub(crate) fn number<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     if !d.is_human_readable() {
         return Option::deserialize(d);

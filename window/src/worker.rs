@@ -58,6 +58,7 @@ enum Ask {
     /// Something may have changed that nobody named.
     LookAtAll,
     Tools(Vec<Tool>),
+    Folders(Vec<(Tool, PathBuf)>),
     Refresh(Option<Duration>),
     Hidden(bool),
     Extras(Option<Option<String>>),
@@ -111,6 +112,8 @@ pub struct Week {
     pub dates: String,
     pub cost: f64,
     pub tokens: u64,
+    /// Those that `cost` leaves out.
+    pub unpriced_tokens: u64,
     /// The name of each day and what it cost.
     pub days: Vec<(String, f64)>,
     pub tool: String,
@@ -144,9 +147,10 @@ impl Worker {
                 let _ = tell.send(n);
                 wake();
             };
-            let live = Live::open_in(env.clone(), data_dir.clone(), tools);
+            let live = Live::open_in(env.clone(), data_dir.clone(), tools.clone());
             let start = Start {
                 env,
+                tools,
                 data_dir,
                 command_code,
                 refresh,
@@ -154,6 +158,19 @@ impl Worker {
             run(live, start, again, &asked, tell);
         });
         Self { ask, news, ended }
+    }
+
+    /// One that never looks at anything, for `--sample`.
+    pub fn idle() -> Self {
+        let (ask, _) = mpsc::channel();
+        let (_, news) = mpsc::channel();
+        let (_, ended) = mpsc::channel();
+        Self { ask, news, ended }
+    }
+
+    /// Looks in these folders of the person's too, beside the usual ones.
+    pub fn set_folders(&self, folders: Vec<(Tool, PathBuf)>) {
+        let _ = self.ask.send(Ask::Folders(folders));
     }
 
     pub fn set_tools(&self, tools: Vec<Tool>) {
@@ -213,6 +230,7 @@ impl Drop for Worker {
 
 struct Start {
     env: Env,
+    tools: Vec<Tool>,
     data_dir: PathBuf,
     command_code: Option<CommandCodePlan>,
     refresh: Option<Duration>,
@@ -220,7 +238,8 @@ struct Start {
 
 fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, tell: impl Fn(News)) {
     let Start {
-        env,
+        mut env,
+        mut tools,
         data_dir,
         mut command_code,
         mut refresh,
@@ -256,6 +275,16 @@ fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, te
         if TELLS_LATE && !all {
             paths.extend(live.maybe_open());
         }
+        // A look at a few files says nothing about the others.
+        let told = last.problems.clone();
+        if all {
+            last.problems.clear();
+        } else {
+            let is_looked_at = |p: &String| {
+                (paths.iter()).any(|path| p.starts_with(&format!("{}: ", path.display())))
+            };
+            last.problems.retain(|p| !is_looked_at(p));
+        }
         while ask.is_none() {
             let step = if all {
                 live.step(STEP)
@@ -263,8 +292,12 @@ fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, te
                 live.step_for(&paths, STEP)
             };
             changed |= step.changed;
-            let errors_changed = step.errors != last.problems;
-            last.problems = step.errors;
+            for error in step.errors {
+                if !last.problems.contains(&error) {
+                    last.problems.push(error);
+                }
+            }
+            let errors_changed = last.problems != told;
             last.took = begin.elapsed();
             let done = step.finished;
             // Forecasts and spikes also move with the time.
@@ -304,9 +337,14 @@ fn run(mut live: Live, start: Start, ask: Sender<Ask>, asked: &Receiver<Ask>, te
             )
         }) {
             None | Some(Ask::Changed(_) | Ask::LookAtAll) => {}
-            Some(Ask::Tools(tools)) => {
+            Some(ask @ (Ask::Tools(_) | Ask::Folders(_))) => {
                 let _ = live.save();
-                live = Live::open_in(env.clone(), data_dir.clone(), tools);
+                match ask {
+                    Ask::Tools(new) => tools = new,
+                    Ask::Folders(new) => env.folders = new,
+                    _ => {}
+                }
+                live = Live::open_in(env.clone(), data_dir.clone(), tools.clone());
                 live.set_command_code_plan(command_code);
                 due.looked = None;
                 tell(last.news(&mut live, Some(Reading::default())));
@@ -502,6 +540,7 @@ fn extras(live: &Live, model: Option<&str>) -> Extras {
             dates,
             cost: days.total.cost,
             tokens: days.total.tokens.total(),
+            unpriced_tokens: days.total.unpriced_tokens,
             days: (0..7)
                 .map(|i| {
                     let day = first.saturating_add(i.days());
@@ -589,6 +628,7 @@ mod tests {
         let env = Env {
             home: home.to_owned(),
             vars: Default::default(),
+            folders: vec![],
         };
         Worker::start(env, home.join("data"), tools, None, None, || {})
     }
@@ -618,6 +658,85 @@ mod tests {
         // The file is still open. A slow computer gathers changes for up to 15 seconds.
         assert_eq!(output(&worker, 20), Some(12));
         assert_eq!(output(&worker, 5), None);
+    }
+
+    #[test]
+    fn a_problem_is_told_until_it_is_over() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude/projects/p");
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("s.jsonl");
+        fs::write(&log, line("a", 5) + "\n").unwrap();
+        // Something that cannot be listed.
+        let other = home.path().join(".config/claude/projects");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, "").unwrap();
+
+        let worker = start(home.path(), vec![Tool::Claude]);
+        let problems = |output: u64| {
+            loop {
+                let news = worker.news.recv_timeout(Duration::from_secs(20)).unwrap();
+                if news.reading.is_none() && news.snapshot.all.total.output == output {
+                    return news.problems.len();
+                }
+            }
+        };
+        assert_eq!(problems(5), 1);
+        let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+        writeln!(file, "{}", line("b", 7)).unwrap();
+        drop(file);
+        assert_eq!(problems(12), 1);
+        fs::remove_file(&other).unwrap();
+        worker.look_now();
+        assert_eq!(problems(12), 0);
+    }
+
+    #[test]
+    fn use_without_a_price_is_not_told_as_free() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude/projects/p");
+        fs::create_dir_all(&dir).unwrap();
+        let now = Timestamp::now().to_string();
+        let one = line("a", 90).replace("2026-12-01T10:00:00.000Z", &now);
+        fs::write(
+            dir.join("s.jsonl"),
+            one.replace("claude-sonnet-5-6", "my-private-model") + "\n",
+        )
+        .unwrap();
+        let worker = start(home.path(), vec![Tool::Claude]);
+        worker.set_extras(Some(None));
+        let week = loop {
+            let news = worker.news.recv_timeout(Duration::from_secs(20)).unwrap();
+            if let (None, Some(extras)) = (news.reading, news.extras) {
+                break extras.week;
+            }
+        };
+        assert_eq!((week.tokens, week.unpriced_tokens), (100, 100));
+        assert_eq!(
+            crate::more::week_words(&week),
+            ("100 tokens".into(), "have no known price".into(), None)
+        );
+        let part = Week {
+            unpriced_tokens: 40,
+            cost: 3.0,
+            ..week
+        };
+        let (large, small, note) = crate::more::week_words(&part);
+        assert_eq!(
+            (large.as_str(), small.as_str()),
+            ("$3.00", "100 tokens, at API prices")
+        );
+        assert_eq!(note.unwrap(), "40 tokens have no known price");
+        // One that is really free.
+        assert_eq!(
+            crate::more::week_words(&Week {
+                unpriced_tokens: 0,
+                cost: 0.0,
+                ..part
+            })
+            .0,
+            "$0.00"
+        );
     }
 
     #[test]

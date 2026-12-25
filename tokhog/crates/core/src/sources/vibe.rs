@@ -34,8 +34,14 @@ pub(crate) fn beside(meta: &Path) -> Vec<PathBuf> {
     list
 }
 
+/// None of them is nearly as large as this, and all of one is held in memory.
+fn small(path: &Path) -> Option<Vec<u8>> {
+    let is_small = fs::metadata(path).is_ok_and(|m| m.len() <= 256 << 20);
+    is_small.then(|| fs::read(path).ok())?
+}
+
 fn projection(folder: &Path) -> Option<PathBuf> {
-    let current: Value = serde_json::from_slice(&fs::read(folder.join("CURRENT")).ok()?).ok()?;
+    let current: Value = serde_json::from_slice(&small(&folder.join("CURRENT"))?).ok()?;
     let name = current["generation"].as_str()?;
     (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
         .then(|| folder.join("generations").join(name).join("projection-state.json"))
@@ -59,12 +65,12 @@ fn from_journal(meta: &Path) -> Sum {
     const CALL: [&str; 3] = ["input_tokens", "output_tokens", "cached_input_tokens"];
     let folder = meta.parent().unwrap_or(meta);
     let mut running = projection(folder)
-        .and_then(|p| serde_json::from_slice::<Value>(&fs::read(p).ok()?).ok())
+        .and_then(|p| serde_json::from_slice::<Value>(&small(&p)?).ok())
         .map(|v| sum(&v["snapshot"]["session"]["tokenUsage"], RUNNING))
         .unwrap_or_default();
     let mut calls = Sum::default();
     for file in beside(meta).iter().filter(|p| p.extension().is_some_and(|e| e == "jsonl")) {
-        let text = fs::read(file).unwrap_or_default();
+        let text = small(file).unwrap_or_default();
         // The last line may still be half written.
         for v in text.split(|&b| b == b'\n').filter_map(|l| serde_json::from_slice::<Value>(l).ok()) {
             let result = &v["payload"]["result"];

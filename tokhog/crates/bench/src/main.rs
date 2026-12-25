@@ -142,7 +142,7 @@ fn memory(name: &str) -> String {
 }
 
 fn watch(home: &Path, seconds: u64) -> std::io::Result<()> {
-    let env = Env { home: home.to_owned(), vars: Default::default() };
+    let env = Env { home: home.to_owned(), vars: Default::default(), folders: vec![] };
     let data = home.join("tokhog-data");
     let _ = fs::remove_dir_all(&data);
     let tools = vec![Tool::Claude, Tool::Codex, Tool::OpenCode];
@@ -153,8 +153,9 @@ fn watch(home: &Path, seconds: u64) -> std::io::Result<()> {
     drop(live);
 
     // The same again the way a window does it.
-    fs::remove_dir_all(home.join("tokhog-data")).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
-    let env = Env { home: home.to_owned(), vars: Default::default() };
+    fs::remove_dir_all(home.join("tokhog-data"))
+        .or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+    let env = Env { home: home.to_owned(), vars: Default::default(), folders: vec![] };
     let mut live = Live::open_in(env, home.join("tokhog-data"), tools);
     let start = Instant::now();
     let mut steps = vec![];

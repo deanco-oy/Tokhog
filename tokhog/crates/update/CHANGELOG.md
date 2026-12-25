@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.10.0
+
+New:
+
+- Counts Pi.
+- Settings tells for each tool whether its logs were found and when you last used it, or where Tokhog looked.
+- More folders: add folders in Settings for logs kept in another place, or for a second profile.
+
+Numbers:
+
+- Cline: also counts its subagents, and requests that Cline removed from a task or used to shorten it.
+- One odd or damaged entry no longer hides the rest of a tool's usage, and a log that cannot be read for a moment keeps the usage already known. Tokhog tells you about it.
+- Use of a model without a known price is no longer shown as $0.00 in the picture of your week, on the More page and in Tokhog Wrapped. A price of 0 that a tool wrote down counts as no known price.
+- `tokhog cursor sync --email` keeps that member's usage apart from the team's. The next sync of the whole team fetches 90 days again, to fill what may be missing.
+- `tokhog forget-deleted` also works while the window is open.
+- If the file with usage from deleted logs is damaged, Tokhog says so and keeps a copy instead of writing over it.
+
+Smaller things:
+
+- `--sample` no longer reads your logs or saves anything from them.
+- A problem with a log stays on the screen until it is over.
+- Limits that reset in 6 days or more show the date instead of only the weekday.
+- Tables stay readable in a narrow terminal.
+
 ## 0.9.2
 
 - The first release on GitHub. From now on Tokhog can look for new versions and install them, if you allow it.

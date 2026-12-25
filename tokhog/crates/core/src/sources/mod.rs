@@ -17,6 +17,7 @@ pub(crate) mod minimax;
 pub(crate) mod muse;
 pub(crate) mod openclaw;
 pub(crate) mod opencode;
+pub(crate) mod pi;
 pub(crate) mod qwen;
 pub(crate) mod vibe;
 pub(crate) mod zcode;
@@ -56,10 +57,12 @@ pub enum Tool {
     Qwen,
     Cline,
     Cursor,
+    // The cache holds the place in this list, so new ones go to the end.
+    Pi,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 21] = [
+    pub const ALL: [Tool; 22] = [
         Tool::Claude,
         Tool::Codex,
         Tool::OpenCode,
@@ -81,18 +84,19 @@ impl Tool {
         Tool::Qwen,
         Tool::Cline,
         Tool::Cursor,
+        Tool::Pi,
     ];
 
-    /// Short name for the command line and JSON.
     /// Raise the number of a tool when its reader changes, so that its logs are
     /// read again. Those of others are not, and deleted ones stay as they were.
     pub(crate) fn reader(self) -> u8 {
         match self {
-            Tool::Kimi | Tool::OpenClaw | Tool::CommandCode | Tool::Cursor | Tool::Hermes => 2,
+            Tool::Kimi | Tool::OpenClaw | Tool::CommandCode | Tool::Cursor | Tool::Hermes | Tool::Cline => 2,
             _ => 1,
         }
     }
 
+    /// Short name for the command line and JSON.
     pub fn key(self) -> &'static str {
         match self {
             Tool::Claude => "claude",
@@ -116,6 +120,7 @@ impl Tool {
             Tool::Qwen => "qwen",
             Tool::Cline => "cline",
             Tool::Cursor => "cursor",
+            Tool::Pi => "pi",
         }
     }
 
@@ -142,6 +147,7 @@ impl Tool {
             Tool::Qwen => "Qwen Code",
             Tool::Cline => "Cline",
             Tool::Cursor => "Cursor",
+            Tool::Pi => "Pi",
         }
     }
 
@@ -164,6 +170,12 @@ impl Tool {
 
     /// Folders that may hold this tool's logs. They need not exist.
     pub fn roots(self, env: &Env) -> Vec<PathBuf> {
+        let mut roots = self.usual_roots(env);
+        roots.extend(env.folders.iter().filter(|(tool, _)| *tool == self).map(|(_, folder)| folder.clone()));
+        roots
+    }
+
+    fn usual_roots(self, env: &Env) -> Vec<PathBuf> {
         match self {
             Tool::Claude => claude::roots(env),
             Tool::Codex => codex::roots(env),
@@ -186,6 +198,7 @@ impl Tool {
             Tool::Qwen => qwen::roots(env),
             Tool::Cline => cline::roots(env),
             Tool::Cursor => cursor::roots(env),
+            Tool::Pi => pi::roots(env),
         }
     }
 
@@ -193,7 +206,7 @@ impl Tool {
     pub(crate) fn format(self, path: &Path) -> Option<Format> {
         let name = path.file_name()?.to_str()?;
         match self {
-            Tool::Claude | Tool::Qwen | Tool::MiniMax => name.ends_with(".jsonl").then_some(Format::Lines),
+            Tool::Claude | Tool::Qwen | Tool::MiniMax | Tool::Pi => name.ends_with(".jsonl").then_some(Format::Lines),
             Tool::Codex | Tool::DeepSeek if name.ends_with(".jsonl") => Some(Format::Lines),
             Tool::Codex => name.ends_with(".jsonl.zst").then_some(Format::ZstdLines),
             Tool::DeepSeek => name.ends_with(".jsonl.zstd").then_some(Format::ZstdLines),
@@ -209,7 +222,7 @@ impl Tool {
             Tool::Antigravity => name.ends_with(".db").then_some(Format::Sqlite),
             Tool::Mimo => (name.starts_with("mimocode") && name.ends_with(".db")).then_some(Format::Sqlite),
             Tool::Vibe => (name == "meta.json").then_some(Format::Whole),
-            Tool::Cursor if name == "team.jsonl" => Some(Format::Lines),
+            Tool::Cursor if name.ends_with(".jsonl") => Some(Format::Lines),
             Tool::Cursor => name.ends_with(".csv").then_some(Format::Whole),
             Tool::Copilot => (name == "events.jsonl").then_some(Format::Lines),
             Tool::Gemini if !in_folder(path, "chats") => None,
@@ -248,6 +261,7 @@ impl Tool {
                         Tool::OpenCode | Tool::Mimo | Tool::Cline | Tool::Hermes | Tool::ZCode
                         | Tool::Antigravity | Tool::Vibe => &[],
                         Tool::Cursor => cursor::WORDS,
+                        Tool::Pi => pi::WORDS,
                     };
                     (tool, LineFilter::new(words))
                 })
@@ -284,6 +298,7 @@ pub(crate) enum State {
     OpenClaw(openclaw::State),
     DeepSeek(deepseek::State),
     LmStudio(lmstudio::State),
+    Pi(pi::State),
 }
 
 impl State {
@@ -297,6 +312,7 @@ impl State {
             Tool::OpenClaw => State::OpenClaw(Default::default()),
             Tool::DeepSeek => State::DeepSeek(Default::default()),
             Tool::LmStudio => State::LmStudio(Default::default()),
+            Tool::Pi => State::Pi(Default::default()),
             _ => State::Nothing,
         }
     }
@@ -322,6 +338,7 @@ pub(crate) fn line(tool: Tool, state: &mut State, path: &Path, line: &[u8], out:
             Some(())
         }
         (Tool::MiniMax, _) => minimax::line(path, line, out),
+        (Tool::Pi, State::Pi(s)) => pi::line(s, path, line, out),
         _ => unreachable!("{tool:?} has no line format"),
     };
     if ok.is_none() {
@@ -329,7 +346,8 @@ pub(crate) fn line(tool: Tool, state: &mut State, path: &Path, line: &[u8], out:
     }
 }
 
-pub(crate) fn whole(tool: Tool, path: &Path, text: &[u8], out: &mut FileData) {
+/// Returns whether the document could be read.
+pub(crate) fn whole(tool: Tool, path: &Path, text: &[u8], out: &mut FileData) -> bool {
     let ok = match tool {
         Tool::Gemini => gemini::whole(path, text, out),
         Tool::Cline => cline::whole(path, text, out),
@@ -341,6 +359,7 @@ pub(crate) fn whole(tool: Tool, path: &Path, text: &[u8], out: &mut FileData) {
     if ok.is_none() {
         out.bad_lines += 1;
     }
+    ok.is_some()
 }
 
 /// Returns whether everything was read. Only OpenCode's databases are known to
@@ -385,16 +404,62 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
 pub struct Env {
     pub home: PathBuf,
     pub vars: HashMap<String, String>,
+    /// Folders the person added, beside the usual ones.
+    pub folders: Vec<(Tool, PathBuf)>,
 }
 
 impl Env {
     pub fn current() -> Self {
-        Self {
-            home: std::env::home_dir().unwrap_or_default(),
-            vars: std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .collect(),
+        let vars =
+            std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
+        Self { home: std::env::home_dir().unwrap_or_default(), vars, folders: vec![] }
+    }
+
+    fn folders_file(&self) -> PathBuf {
+        self.data_dir().join("folders.txt")
+    }
+
+    /// Takes in the folders the person added. The window and the command line share
+    /// them. Call it after [`move_old_data`](Self::move_old_data).
+    pub fn load_folders(&mut self) {
+        let text = std::fs::read_to_string(self.folders_file()).unwrap_or_default();
+        self.folders = (text.lines())
+            .filter_map(|l| l.split_once('='))
+            .filter_map(|(key, folder)| Some((Tool::ALL.into_iter().find(|t| t.key() == key)?, folder.into())))
+            .collect();
+    }
+
+    /// Also counts what is in this folder, from now on and after the next start. The
+    /// error is in words for the person.
+    pub fn add_folder(&mut self, tool: Tool, folder: &Path) -> Result<(), String> {
+        // A drive or a home folder takes minutes to look through, every time.
+        if self.home.starts_with(folder) {
+            return Err("choose the folder of the tool itself, not one with everything in it".into());
         }
+        if folder.to_str().is_none_or(|f| f.contains(['\n', '\r'])) {
+            return Err("the name of this folder cannot be saved".into());
+        }
+        if tool.roots(self).iter().any(|root| folder.starts_with(root)) {
+            return Err("Tokhog already looks there".into());
+        }
+        self.change_folders(|all| all.push((tool, folder.to_owned())))
+    }
+
+    /// Takes a folder out again. The logs in it no longer count.
+    pub fn remove_folder(&mut self, tool: Tool, folder: &Path) -> Result<(), String> {
+        self.change_folders(|all| all.retain(|(t, f)| !(*t == tool && f == folder)))
+    }
+
+    fn change_folders(&mut self, change: impl FnOnce(&mut Vec<(Tool, PathBuf)>)) -> Result<(), String> {
+        let mut folders = self.folders.clone();
+        change(&mut folders);
+        let text: String = folders.iter().map(|(t, f)| format!("{}={}\n", t.key(), f.display())).collect();
+        let file = self.folders_file();
+        std::fs::create_dir_all(self.data_dir())
+            .and_then(|()| std::fs::write(file, text))
+            .map_err(|e| e.to_string())?;
+        self.folders = folders;
+        Ok(())
     }
 
     /// Before 2026-12-25 this program had another name. Takes over the folders
@@ -437,6 +502,12 @@ impl Env {
 
     pub(crate) fn path(&self, name: &str) -> Option<PathBuf> {
         self.vars.get(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+    }
+
+    /// Like [`path`](Self::path), for a variable that may begin with `~/`.
+    pub(crate) fn home_path(&self, name: &str) -> Option<PathBuf> {
+        let path = self.path(name)?;
+        Some(path.strip_prefix("~").map(|rest| self.home.join(rest)).unwrap_or(path))
     }
 
     /// Reads a variable that may list several folders with commas.

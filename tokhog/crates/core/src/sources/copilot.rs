@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::Env;
 use crate::event::{Event, FileData, Tokens, hash};
-use crate::num::{count, number, time_ms};
+use crate::num::{count, maybe_count, number, time_ms};
 
 pub(super) const WORDS: &[&str] = &["\"session.usage_record\"", "\"session.shutdown\""];
 
@@ -62,6 +62,7 @@ struct Record {
 #[serde(rename_all = "camelCase")]
 struct Accounting {
     source_session_id: Option<String>,
+    #[serde(default, deserialize_with = "maybe_count")]
     sequence: Option<u64>,
 }
 

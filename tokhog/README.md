@@ -38,12 +38,16 @@ logs. The other readers were tested on made-up sample logs only.
 
 | Counted from files on your computer | Limits |
 | --- | --- |
-| Claude Code, Codex, OpenCode, Gemini CLI, OpenClaw, Kimi (CLI, Code, Work), Command Code, MiMo Code and Desktop, Muse Code, ZCode, DeepSeek Harness, MiniMax Code, Qwen Code, Cline | |
+| Claude Code, Codex, OpenCode, Gemini CLI, OpenClaw, Kimi (CLI, Code, Work), Command Code, MiMo Code and Desktop, Muse Code, ZCode, DeepSeek Harness, MiniMax Code, Qwen Code, Cline, Pi | |
 | GitHub Copilot | Only the command line tool, not the editor extensions |
 | Grok Build | Only the command line tool |
 | Hermes Agent, Mistral Vibe | One total per session, counted on the day it started. Hermes also tells how many requests it made |
 | Antigravity | Only newer `.db` files; the older ones are encrypted |
 | LM Studio | Only requests to its local server, not chats in the app; costs nothing |
+
+Folders added under More folders in the window's Settings are read too, by both
+programs. They are kept in `folders.txt` beside Tokhog's other data, one
+`tool=folder` on each line. `tokhog sources` lists them.
 
 **Needs a file or a key:** Cursor and the Grok Build desktop app, see below.
 
@@ -84,7 +88,7 @@ Cursor keeps its numbers online. Pick one:
 - For teams: `tokhog cursor connect` stores an Admin API key in Windows
   Credential Manager or the macOS Keychain, and `tokhog cursor sync` fetches
   the team's usage. `--email`
-  limits it to one member. `tokhog cursor disconnect` removes the key and
+  gets one member's instead, and keeps it apart from the team's. `tokhog cursor disconnect` removes the key and
   the usage kept here.
 
 The team key was tested only against a pretend server.
@@ -94,8 +98,8 @@ The team key was tested only against a pretend server.
 The price list is built in (LiteLLM's list plus vendors' price pages, read on
 2026-12-24). Subscriptions are not taken into account: the cost is what the
 same tokens would cost through the API. If a model is not in the list, the cost
-the tool wrote down is used; if there is none, its tokens are shown as
-unpriced. Models that OpenCode offers with `-free` in their name count as $0.
+the tool wrote down is used; if there is none, or it is 0, its tokens are shown
+as unpriced. Models that OpenCode offers with `-free` in their name count as $0.
 Names that only add how hard to think, such as `-high` or `-tiered`, get the
 price of the plain model, which is an assumption. `tools/update_prices.py` rebuilds the list.
 

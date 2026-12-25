@@ -11,7 +11,7 @@ use serde_json::value::RawValue;
 
 use super::Env;
 use crate::event::{Event, FileData, Speed, Tokens, hash};
-use crate::num::{count, time_ms};
+use crate::num::{count, maybe_count, time_ms};
 
 pub(super) const WORDS: &[&str] = &["\"usage\""];
 
@@ -76,6 +76,7 @@ struct Usage<'a> {
     output_tokens: u64,
     #[serde(deserialize_with = "count")]
     cache_read_input_tokens: u64,
+    #[serde(deserialize_with = "maybe_count")]
     cache_creation_input_tokens: Option<u64>,
     cache_creation: Option<CacheCreation>,
     output_tokens_details: Option<OutputDetails>,
