@@ -128,6 +128,9 @@ jobs:
           if ls out/*macos* > /dev/null 2>&1; then
             printf '\n**On a Mac:** GitHub built and started these programs, but nobody has used them on a real Mac yet. Please tell us how it goes.\n' >> notes.md
           fi
+          # A draft from an earlier try makes room. What is published stays.
+          gh api "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"v$version\") | .id" |
+            while read -r id; do gh api -X DELETE "repos/$GH_REPO/releases/$id"; done
           gh release create "v$version" out/* --draft --target "$GITHUB_SHA" --title "Tokhog $version" --notes-file notes.md
         env:
           GH_TOKEN: ${{ github.token }}

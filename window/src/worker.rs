@@ -607,8 +607,9 @@ mod tests {
         assert_eq!(output(&worker, 5), Some(5));
         let mut file = OpenOptions::new().append(true).open(&log).unwrap();
         writeln!(file, "{}", line("b", 7)).unwrap();
-        // Sooner than the look that happens anyway.
-        assert_eq!(output(&worker, 5), Some(12));
+        // Sooner than the look that happens anyway after 30 seconds. A slow computer
+        // gathers changes for up to 15.
+        assert_eq!(output(&worker, 20), Some(12));
         assert_eq!(output(&worker, 5), None);
     }
 
