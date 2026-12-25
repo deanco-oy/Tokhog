@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # The newer Macs of macos-latest are often not to be had.
+        os: [windows-latest, macos-15-intel]
         folder: [tokhog, window]
     runs-on: ${{ matrix.os }}
     defaults:
