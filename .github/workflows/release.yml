@@ -8,13 +8,26 @@ permissions:
 env:
   TOKHOG_REPOSITORY: ${{ github.repository }}
 jobs:
+  key:
+    # First, because everything else takes much longer.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y minisign
+      - run: release/key.sh "$RUNNER_TEMP/key" && rm "$RUNNER_TEMP/key"
+        env:
+          SIGNING_KEY: ${{ secrets.TOKHOG_SIGNING_KEY }}
   build:
+    needs: key
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x64, end: .exe }
-          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64, end: "" }
+          # Newer Macs are scarce at GitHub, and an older one can build for them.
+          - { os: macos-15-intel, target: aarch64-apple-darwin, name: macos-arm64, end: "" }
           - { os: macos-15-intel, target: x86_64-apple-darwin, name: macos-x64, end: "" }
     runs-on: ${{ matrix.os }}
     defaults:
@@ -37,9 +50,11 @@ jobs:
       # So that the program runs without Microsoft's extra files.
       - if: runner.os == 'Windows'
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
-      - run: cargo test --workspace --locked
+      - if: matrix.name != 'macos-arm64'
+        run: cargo test --workspace --locked
         working-directory: tokhog
-      - run: cargo test --locked
+      - if: matrix.name != 'macos-arm64'
+        run: cargo test --locked
         working-directory: window
       - run: cargo build --release --locked -p tokhog --target ${{ matrix.target }}
         working-directory: tokhog
@@ -55,6 +70,7 @@ jobs:
             release/mac-app.sh "window/target/${{ matrix.target }}/release/tokhog-window" "$VERSION" "$PWD/out/tokhog-window-${{ matrix.name }}.zip"
           fi
       - name: Start both programs
+        if: matrix.name != 'macos-arm64'
         run: |
           out/tokhog-command-${{ matrix.name }}${{ matrix.end }} --version | grep -F "$VERSION"
           program="window/target/${{ matrix.target }}/release/tokhog-window${{ matrix.end }}"
@@ -69,9 +85,9 @@ jobs:
           path: out/
           if-no-files-found: error
   draft:
-    needs: build
+    needs: [key, build]
     # GitHub is sometimes short of Macs. A release needs only the Windows programs.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.key.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -107,9 +123,7 @@ jobs:
       - name: Sign what can update itself
         run: |
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' window/Cargo.toml | head -1)"
-          test -n "$SIGNING_KEY"
-          umask 077
-          printf '%s\n' "$SIGNING_KEY" | tr -d '\r' > "$RUNNER_TEMP/key"
+          release/key.sh "$RUNNER_TEMP/key"
           cd out
           for file in tokhog-window-windows-x64.exe tokhog-command-windows-x64.exe tokhog-command-macos-arm64 tokhog-command-macos-x64; do
             case "$file" in *macos*) test -e "$file" || continue ;; esac
@@ -126,7 +140,7 @@ jobs:
           awk -v v="## $version" '$0 == v { on = 1; next } /^## / { on = 0 } on' tokhog/crates/update/CHANGELOG.md > notes.md
           test -s notes.md
           if ls out/*macos* > /dev/null 2>&1; then
-            printf '\n**On a Mac:** GitHub built and started these programs, but nobody has used them on a real Mac yet. Please tell us how it goes.\n' >> notes.md
+            printf '\n**On a Mac:** this is an early version. GitHub built it, but nobody has used it on a real Mac yet. Please tell us how it goes.\n' >> notes.md
           fi
           # A draft from an earlier try makes room. What is published stays.
           gh api "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"v$version\") | .id" |
