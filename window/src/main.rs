@@ -251,7 +251,10 @@ impl App {
         });
         view::set_private(settings.private);
         #[cfg(any(windows, target_os = "macos"))]
-        let tray = tray::create(ctx, act, settings.pet);
+        // A Mac allows it only on the main thread, where tests do not run.
+        let tray = (!cfg!(test))
+            .then(|| tray::create(ctx, act, settings.pet))
+            .flatten();
         let mut living = hogs::Hogs::load(ctx);
         living.living.wear(ctx, &outfit::worn(&settings.wears));
         Self {
